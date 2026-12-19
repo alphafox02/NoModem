@@ -43,13 +43,17 @@ static bool tones(const float *x, int n, float t, float cfo, float y[62][2])
 	const int i0 = (int)lroundf(t);
 	if (i0 < 0 || i0 + CS_PSS_LEN > n) return false;
 	for (int k = 0; k < 62; k++) {
-		const float f = (cs_tone_hz(k) + cfo) / CS_FS;
-		float re = 0, im = 0;
+		/* The tone's phase -2 pi f (i0 + m - t) as a phasor turned one step a sample: two libm calls a tone, not
+		 * two a sample (sinf costs thousands of cycles in some C libraries). */
+		const float f = (cs_tone_hz(k) + cfo) / CS_FS, a0 = -two_pi * f * ((float)i0 - t), da = -two_pi * f;
+		const float dc = cosf(da), ds = sinf(da);
+		float c = cosf(a0), s = sinf(a0), re = 0, im = 0;
 		for (int m = 0; m < CS_PSS_LEN; m++) {
-			const float a = -two_pi * f * ((float)(i0 + m) - t), c = cosf(a), s = sinf(a);
-			const float xr = x[2 * (i0 + m)], xi = x[2 * (i0 + m) + 1];
+			const float xr = x[2 * (i0 + m)], xi = x[2 * (i0 + m) + 1], cn = c * dc - s * ds;
 			re += xr * c - xi * s;
 			im += xr * s + xi * c;
+			s = s * dc + c * ds;
+			c = cn;
 		}
 		y[k][0] = re;
 		y[k][1] = im;

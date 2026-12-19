@@ -197,17 +197,21 @@ void pss_search_at(const float *x, int n, int center, int step, int shifts, stru
 /* The 4 block sums of x[lag..] against reference r turned by cfo. */
 static float block_sums(const float *x, int nid2, float cfo, float s[nblk][2])
 {
-	float energy = 0;
+	/* The offset's phase 2 pi cfo m / g_fs as a phasor turned one step a sample (no libm call a sample). */
+	const float da = two_pi * cfo / g_fs, dc = cosf(da), ds = sinf(da);
+	float energy = 0, c = 1.0f, sn = 0.0f;
 	for (int b = 0; b < nblk; b++) {
 		float re = 0, im = 0;
 		for (int m = b * g_len / nblk; m < (b + 1) * g_len / nblk; m++) {
-			const float a = two_pi * cfo * (float)m / g_fs, c = cosf(a), sn = sinf(a);
 			const float pr = g_ref[nid2][m][0] * c - g_ref[nid2][m][1] * sn;
 			const float pi = g_ref[nid2][m][0] * sn + g_ref[nid2][m][1] * c;
 			const float xr = x[2 * m], xi = x[2 * m + 1];
 			re += xr * pr + xi * pi; /* x conj(p) */
 			im += xi * pr - xr * pi;
 			energy += xr * xr + xi * xi;
+			const float cn = c * dc - sn * ds;
+			sn = sn * dc + c * ds;
+			c = cn;
 		}
 		s[b][0] = re;
 		s[b][1] = im;

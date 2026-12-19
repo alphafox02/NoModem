@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * sdr_os: the only OS door of the radio library (ESP-IDF / FreeRTOS); no OS type in the interface except
- * through sdr_*_t. Cycle counts are per-core CCOUNT at 240 MHz: compare only values read on the same core.
+ * through sdr_*_t. Cycle counts are the per-core CPU cycle counter (CCOUNT on the ESP32-S3, the cycle CSR
+ * on the ESP32-S31) at SDR_CYCLES_PER_US: compare only values read on the same core.
  */
 
 #ifndef SDR_OS_H_
@@ -39,7 +40,8 @@ extern "C" {
 
 /* Cycle counter */
 
-#define SDR_CYCLES_PER_US 240U
+/* The CPU clock: every cycle count of the radio is in these units (sdkconfig.lte sets it per target). */
+#define SDR_CYCLES_PER_US (CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ + 0U)
 
 /* Cycle counter of the calling core; inlined, so it runs from wherever its caller runs. */
 static ALWAYS_INLINE uint32_t sdr_cycles32(void)

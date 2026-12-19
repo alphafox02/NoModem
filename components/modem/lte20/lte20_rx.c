@@ -34,7 +34,7 @@ uint64_t lte20_rx_cycle(const struct lte20_cell *cell, uint32_t sf_abs)
 
 uint32_t lte20_rx_next(const struct lte20_cell *cell, unsigned period, unsigned phase, uint32_t lead_us)
 {
-	const uint64_t earliest = sdr_cycles64() + (uint64_t)lead_us * 240U;
+	const uint64_t earliest = sdr_cycles64() + (uint64_t)lead_us * SDR_CYCLES_PER_US;
 	uint32_t n = cell->ref_sf;
 
 	if (earliest > cell->ref_cycle) n += (uint32_t)((earliest - cell->ref_cycle) / LTE20_SF_CYCLES) + 2U;
@@ -43,7 +43,7 @@ uint32_t lte20_rx_next(const struct lte20_cell *cell, unsigned period, unsigned 
 
 int lte20_rx_sync(struct lte20_cell *cell)
 {
-	const double cycles_per_sample = 240.0 / 15.36; /* the 10 MHz decoder's 15.36 MS/s grid */
+	const double cycles_per_sample = SDR_CYCLES_PER_US / 15.36; /* the 10 MHz decoder's 15.36 MS/s grid */
 	struct esp_sdr_rx_burst burst;
 	uint64_t observed, anchor = 0;
 	int ret;
@@ -70,8 +70,8 @@ int lte20_rx_sync(struct lte20_cell *cell)
 		const uint64_t earliest = sdr_cycles64() + 2U * LTE20_SF_CYCLES;
 		const uint64_t frames = (earliest - anchor + 10U * LTE20_SF_CYCLES - 1U) / (10U * LTE20_SF_CYCLES);
 		const uint64_t expected = anchor + frames * 10U * LTE20_SF_CYCLES;
-		const uint64_t at = expected - 20U * 240U;
-		const int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / 240;
+		const uint64_t at = expected - 20U * SDR_CYCLES_PER_US;
+		const int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / SDR_CYCLES_PER_US;
 		struct esp_sdr_mib mib;
 
 		if (wait_us > 1800) sdr_sleep_us((uint32_t)(wait_us - 1200));
@@ -79,7 +79,7 @@ int lte20_rx_sync(struct lte20_cell *cell)
 		    esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, &burst, at, 5000, &observed) != 0) {
 			continue;
 		}
-		const int nominal = (int)lround(((int64_t)expected - (int64_t)observed - 2100) / cycles_per_sample);
+		const int nominal = (int)lround(((int64_t)expected - (int64_t)observed - (int64_t)ESP_SDR_RX_LAG_CYCLES) / cycles_per_sample);
 		const int start = esp_sdr_dl_refine_cp(burst.words, (int)burst.count, nominal);
 
 		if (esp_sdr_mib_decode(burst.words, (int)burst.count, start, &mib) != 1) continue;
@@ -136,7 +136,7 @@ int lte20_rx_capture_n(struct lte20_cell *cell, uint32_t sf_abs, unsigned sample
 	const uint64_t at = expected - (uint64_t)(lead - *cal) * LTE20_CYCLES_PER_SAMPLE;
 	/* A subframe capture first fills a bank with sentinels (~0.3 ms). */
 	const int64_t lead_us = full ? 700 : 150;
-	const int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / 240;
+	const int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / SDR_CYCLES_PER_US;
 	uint64_t t0;
 	int ret;
 

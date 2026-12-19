@@ -16,8 +16,8 @@
 #include "phy10_priv.h"
 #include "sdr_os.h"
 
-/* Receive trigger bias in cycles: 7.5 us trigger latency + 1.25 us into the CP; 15.6 cycles = one sample. */
-enum { rx_bias_cycles = 2100 };
+/* Receive trigger bias in cycles (ESP_SDR_RX_LAG_CYCLES): 7.5 us trigger latency + 1.25 us into the CP. */
+enum { rx_bias_cycles = ESP_SDR_RX_LAG_CYCLES };
 
 int rach_fft_start(uint64_t expected, uint64_t observed)
 {

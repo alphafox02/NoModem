@@ -6,8 +6,9 @@
 #include "esp_err.h"
 #include "esp_freertos_hooks.h"
 
-_Static_assert(CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ == SDR_CYCLES_PER_US,
-	       "sdr_os: the radio timing assumes a 240 MHz CPU");
+/* The LTE timing works in CPU cycles; the clocks it was measured at. */
+_Static_assert(CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ == 240 || CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ == 320,
+	       "sdr_os: the radio timing needs a 240 or 320 MHz CPU (components/lte_netif/sdkconfig.lte)");
 
 /* 64-bit cycles, one extension per core */
 

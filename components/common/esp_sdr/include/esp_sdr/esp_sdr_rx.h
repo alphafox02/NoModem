@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <esp_sdr/esp_sdr.h>
+#include <sdr_os.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,6 +79,12 @@ int esp_sdr_rx_capture_span_at(enum esp_sdr_rate rate, size_t count, uint64_t at
 /** Copy @p count words of @p span from sample @p from into @p out (fewer when the span ends). */
 void esp_sdr_rx_span_copy(const struct esp_sdr_rx_span *span, size_t from, size_t count,
 			  uint32_t *out);
+
+/** Receive timing bias of a capture's t0 (esp_sdr_rx_capture_at(), struct esp_sdr_rx_span) as the LTE decoders
+ * use it, in ns and in CPU cycles: the first sample comes 7.5 us after t0 (the S3 dump engine's trigger latency;
+ * other radios report t0 to match), and the decoders start 1.25 us into the cyclic prefix. */
+#define ESP_SDR_RX_LAG_NS     8750U
+#define ESP_SDR_RX_LAG_CYCLES (ESP_SDR_RX_LAG_NS * SDR_CYCLES_PER_US / 1000U)
 
 /** @return Capture sample rate in Hz, or 0 for an unknown rate. */
 uint32_t esp_sdr_rx_rate_hz(enum esp_sdr_rate rate);

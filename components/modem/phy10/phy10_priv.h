@@ -17,8 +17,8 @@
 #include "lte_ue_priv.h"
 #include "prach_timing.h"
 
-/* LTE timing uses a 15.36 MS/s grid and the S3's 240 MHz cycle counter. */
-#define LTE_DL_CYCLES_PER_SAMPLE (240.0 / 15.36)
+/* LTE timing uses a 15.36 MS/s grid and the CPU cycle counter. */
+#define LTE_DL_CYCLES_PER_SAMPLE ((double)SDR_CYCLES_PER_US / 15.36)
 
 /* The preamble sent unless the cell's group A is smaller (then its last). LTE_LAB_RAPID: a lab build's choice
  * (apps/lte_sockets/CMakeLists.txt). */
@@ -98,7 +98,7 @@ enum setup_uci { setup_uci_none, setup_uci_cqi, setup_uci_ri };
 static inline int32_t rach_uplink_offset_cycles(uint32_t ta)
 {
 	/* PUSCH and PUCCH share the calibrated transmit timing. */
-	return (rach_prach_offset_us + rach_msg3_offset_us) * cycles_per_us - (int32_t)ta * 125;
+	return (rach_prach_offset_us + rach_msg3_offset_us) * cycles_per_us - lte_ta_cycles(ta);
 }
 
 static inline struct esp_sdr_pucch1a_config rach_pucch(const struct esp_sdr_sib2_rach *common,

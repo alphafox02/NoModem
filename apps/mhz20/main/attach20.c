@@ -387,7 +387,7 @@ static int ul_look(uint32_t sf)
 	look_end();
 	/* The shift's tail runs on CPU1 under the retune (~0.3 ms saved). */
 	if (shift != 0) ret = msg3_real_stage_shift_rb_async(shift);
-	const uint32_t target = (uint32_t)lte20_rx_cycle(&cell, sf + 4U) - (uint32_t)(a.ta * 125);
+	const uint32_t target = (uint32_t)lte20_rx_cycle(&cell, sf + 4U) - (uint32_t)lte_ta_cycles(a.ta);
 	const uint32_t settle = esp_sdr_retune_settle_us();
 	const int32_t margin = (int32_t)(target - sdr_cycles32());
 
@@ -448,7 +448,7 @@ static bool sr_period(unsigned *period, unsigned *phase)
 
 static int pucch_fire(uint32_t sf, const size_t counts[3])
 {
-	const uint32_t target = (uint32_t)lte20_rx_cycle(&cell, sf) - (uint32_t)(a.ta * 125);
+	const uint32_t target = (uint32_t)lte20_rx_cycle(&cell, sf) - (uint32_t)lte_ta_cycles(a.ta);
 	const int32_t wait = (int32_t)(target - sdr_cycles32()) / (int32_t)cycles_per_us - 1500;
 	const uint32_t settle = esp_sdr_retune_settle_us();
 

@@ -5,6 +5,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
 
 struct s3_lte_attach_request {
 	const char *imsi;
@@ -157,9 +160,18 @@ enum s3_lte_ul_rb s3_lte_ul_pick(bool srb2, bool srb1, bool drb_up, bool drb_sta
 /* A session of up to S3_LTE_SESSION_MAX DNS queries on one bearer: query j is due at t0 + TICK * j and starts
  * once the previous one is sent and answered, or REPLY_MS after it was sent. Ends at s3_lte_session_end.
  * Pure: no radio, no log. */
+/* The session's latest end and the knock window: the 32-bit cycle times after Msg4 cover 2^32 CPU cycles
+ * (17.9 s at 240 MHz, 13.4 s at 320 MHz) with 2 s to spare (lte_ue_priv.h asserts it). */
+#if defined(CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ) && CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ > 240
+#define S3_LTE_CAP_END_MS 11400
+#define S3_LTE_CAP_WINDOW_MS 9400
+#else
+#define S3_LTE_CAP_END_MS 15500
+#define S3_LTE_CAP_WINDOW_MS 13000
+#endif
 enum {
 	S3_LTE_SESSION_MAX = 20, S3_LTE_SESSION_TICK_MS = 500, S3_LTE_SESSION_REPLY_MS = 160,
-	S3_LTE_SESSION_MS = 10000, S3_LTE_SESSION_END_MAX = 15500,
+	S3_LTE_SESSION_MS = 10000, S3_LTE_SESSION_END_MAX = S3_LTE_CAP_END_MS,
 	/* Hold mode: the link's end, ms after Msg4 (uint16 ms). */
 	S3_LTE_HOLD_END_MS = 60000,
 };
@@ -190,7 +202,7 @@ int s3_lte_knock_anchor(uint64_t *msg4_cycle, unsigned msg4_subframe, uint64_t r
 			unsigned rar_subframe, uint32_t cycles_per_subframe);
 /* SR occasion: add period cycles to *target until it leads now by lead. Returns the periods added. */
 unsigned s3_lte_sr_skip(uint64_t *target, uint64_t now, uint32_t lead, uint32_t period);
-enum { S3_LTE_WINDOW_MAX = 13000 };
+enum { S3_LTE_WINDOW_MAX = S3_LTE_CAP_WINDOW_MS };
 /* Control-only block with the short BSR alone: srsENB adds 256 bytes per DRB block without a BSR, so its
  * grants never stop by themselves. */
 enum { S3_LTE_BSR_ONLY = 127 };

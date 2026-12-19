@@ -149,6 +149,17 @@ enum {
 /* One subframe of the cell on this board's cycle counter: 240,000 with the crystal's error (rach_run). */
 extern int cycles_per_subframe;
 
+/* A timing advance of ta steps (16 Ts each, 36.213 4.2.3) in CPU cycles: exactly 125 per step at 240 MHz,
+ * 166 2/3 at 320 MHz (rounded to the nearest cycle). */
+static inline int32_t lte_ta_cycles(int32_t ta)
+{
+	/* A step is 25 / 48 us; |ta| stays far below 2^31 / (25 * cycles_per_us). */
+	if ((cycles_per_us * 25) % 48 == 0) return ta * (cycles_per_us * 25 / 48);
+	const int32_t num = ta * cycles_per_us * 25;
+
+	return (num + (num < 0 ? -24 : 24)) / 48;
+}
+
 /* Send loops (SetupComplete and NAS replies): CPU1 renders symbols 3-4 during the grant decode and rotates banks
  * 1-2 while bank 0 plays. The pre-render uses the most frequent RB start and n_DMRS field 0; a different live
  * field re-renders pilots 3 and 10 (PHICH uses n_DMRS, 36.213 9.1.2). NAR rows (setup_nar_rv) fire on a PHICH

@@ -28,7 +28,7 @@
 #if CONFIG_FREERTOS_HZ != 1000
 #error "lte_netif: CONFIG_FREERTOS_HZ must be 1000 (add components/modem/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
 #endif
-#ifndef CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240
+#if CONFIG_IDF_TARGET_ESP32S3 && !defined(CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240)
 #error "lte_netif: the CPU must run at 240 MHz (add components/modem/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
 #endif
 #ifdef CONFIG_FREERTOS_UNICORE

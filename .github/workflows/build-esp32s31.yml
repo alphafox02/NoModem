@@ -1,0 +1,24 @@
+# Build check for the ESP32-S31 (receive only, docs/esp32s31.md): every app, with ESP-IDF master (the S31 is a
+# preview target there). Nothing is released. Runs on pull requests that touch the code, or by hand.
+name: build esp32s31
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["apps/**", "components/**", "third_party/**", ".github/workflows/build-esp32s31.yml"]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [cell_scan, lte_sockets, mhz20]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.app }}
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd apps/${{ matrix.app }}
+          idf.py --preview -B build set-target esp32s31
+          idf.py -B build build

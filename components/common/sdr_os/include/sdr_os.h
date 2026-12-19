@@ -26,8 +26,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
 #include "xtensa/config/core.h"
 #include "xtensa/xtruntime.h"
+#endif
 
 #include "sdr_util.h"
 
@@ -39,7 +41,7 @@ extern "C" {
 
 #define SDR_CYCLES_PER_US 240U
 
-/* CCOUNT of the calling core; inlined, so it runs from wherever its caller runs. */
+/* Cycle counter of the calling core; inlined, so it runs from wherever its caller runs. */
 static ALWAYS_INLINE uint32_t sdr_cycles32(void)
 {
 	return (uint32_t)esp_cpu_get_cycle_count();
@@ -65,6 +67,7 @@ static ALWAYS_INLINE uint32_t sdr_cycles_to_us(uint32_t cycles)
 	return cycles / SDR_CYCLES_PER_US;
 }
 
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
 /* Wait until CCOUNT reaches target, exact to the cycle (one read, then a zero-overhead loop of 1-cycle nops):
  * two waits end exactly target2 - target1 apart; a passed target returns at once. Interrupts masked, IRAM
  * caller, never inside a compiler hardware loop (launder its counter through an empty asm). The 3-byte _nop
@@ -82,6 +85,16 @@ static ALWAYS_INLINE void sdr_wait_cycle(uint32_t target)
 			     : "a"(target)
 			     : "memory");
 }
+#else
+/* Wait until the cycle counter reaches target: a polling loop, so the wait ends up to one loop pass (a few
+ * cycles) after target; a passed target returns at once. Interrupts masked, IRAM caller. */
+static ALWAYS_INLINE void sdr_wait_cycle(uint32_t target)
+{
+	while ((int32_t)(target - sdr_cycles32()) > 0) {
+	}
+	__asm__ __volatile__("" ::: "memory");
+}
+#endif
 
 /* Time and sleep */
 
@@ -119,9 +132,10 @@ void sdr_mutex_unlock(sdr_mutex_t *m);
 
 /* Interrupt mask (calling core only) */
 
-/* Interrupt levels 1 to XCHAL_EXCM_LEVEL (3) masked; inlined, usable from IRAM. */
 typedef unsigned int sdr_irq_state_t;
 
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+/* Interrupt levels 1 to XCHAL_EXCM_LEVEL (3) masked; inlined, usable from IRAM. */
 static ALWAYS_INLINE sdr_irq_state_t sdr_irq_mask(void)
 {
 	return XTOS_SET_INTLEVEL(XCHAL_EXCM_LEVEL);
@@ -131,6 +145,18 @@ static ALWAYS_INLINE void sdr_irq_restore(sdr_irq_state_t state)
 {
 	XTOS_RESTORE_INTLEVEL(state);
 }
+#else
+/* Interrupts masked up to the FreeRTOS critical-section level (as XCHAL_EXCM_LEVEL on the S3); IRAM-safe. */
+static ALWAYS_INLINE sdr_irq_state_t sdr_irq_mask(void)
+{
+	return (sdr_irq_state_t)portSET_INTERRUPT_MASK_FROM_ISR();
+}
+
+static ALWAYS_INLINE void sdr_irq_restore(sdr_irq_state_t state)
+{
+	portCLEAR_INTERRUPT_MASK_FROM_ISR((UBaseType_t)state);
+}
+#endif
 
 /* Random: hardware RNG (a true source while the radio is on) */
 
@@ -139,7 +165,7 @@ static inline void sdr_random_fill(void *buf, size_t len)
 	esp_fill_random(buf, len);
 }
 
-/* Atomics (S32C1I: the object must be in internal RAM), sequentially consistent, IRAM-safe; set/or/and/dec
+/* Atomics (S3: S32C1I, the object must be in internal RAM), sequentially consistent, IRAM-safe; set/or/and/dec
  * return the old value, cas true if swapped. */
 
 typedef long sdr_atomic_t;

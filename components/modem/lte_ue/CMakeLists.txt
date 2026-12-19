@@ -24,5 +24,10 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
   "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${CMAKE_CURRENT_LIST_DIR}/../../common/sdr_os/include/sdr_builtins.h>")
 # Onomondo's allocator: the C library heap (aes_encrypt_init).
 target_compile_definitions(${COMPONENT_LIB} PRIVATE CONFIG_USE_SYSTEM_HEAP)
+# Onomondo's AES under names of its own: hostap's (wpa_supplicant, linked where the radio needs the Wi-Fi driver,
+# as on the ESP32-S31) defines the same symbols.
+foreach(fn aes_encrypt_init aes_encrypt aes_encrypt_deinit aes_decrypt_init aes_decrypt aes_decrypt_deinit)
+  target_compile_definitions(${COMPONENT_LIB} PRIVATE "${fn}=softsim_${fn}")
+endforeach()
 # Onomondo's profile parser passes char hex text as uint8_t (upstream code, vendored unchanged).
 set_property(SOURCE "${uicc}/utils/ss_profile.c" APPEND PROPERTY COMPILE_OPTIONS "-Wno-pointer-sign")

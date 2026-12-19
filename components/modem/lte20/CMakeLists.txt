@@ -9,7 +9,12 @@ set(requires esp_sdr sdr_os lte_phy)
 if(CONFIG_LTE_PHY_ANY_CELL)
   set(tx_srcs)
 endif()
-idf_component_register(SRCS ${rx_srcs} "lte20_pie.S" ${tx_srcs}
+# The vector kernels (lte20_pie.S) on the ESP32-S3; their C models (lte20_front.c, lte20_pdcch.c) elsewhere.
+set(pie_srcs)
+if(CONFIG_IDF_TARGET_ESP32S3)
+  set(pie_srcs "lte20_pie.S")
+endif()
+idf_component_register(SRCS ${rx_srcs} ${pie_srcs} ${tx_srcs}
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "." "../../common/lte_phy" "../lte_ue" "../lte_ue/include" "../phy10" "../../common/lte_sec/include" "${tp}/srsran/include"
                        REQUIRES ${requires})

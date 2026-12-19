@@ -5,7 +5,7 @@ Copied unchanged from these projects (each folder's `UPSTREAM.txt` gives the exa
 | Folder | Project | Licence | Used for |
 |---|---|---|---|
 | `srsran/` | [srsRAN 4G](https://github.com/srsran/srsRAN_4G) | AGPL-3.0 | LTE PHY headers; parts of `components/common/lte_phy` are derived from srsRAN code |
-| `esp-dsp/` | [esp-dsp](https://github.com/espressif/esp-dsp) | Apache-2.0 | Fast FFT kernels for the S3 |
+| `esp-dsp/` | [esp-dsp](https://github.com/espressif/esp-dsp) | Apache-2.0 | Fast FFT kernels for the S3 and the S31 |
 | `esp-sdr/` | [esp-sdr](https://github.com/ESPARGOS/esp-sdr) | GPL-3.0 | Radio tuning tables |
 | `onomondo-uicc/` | [onomondo-uicc](https://github.com/onomondo/onomondo-uicc) | GPL-3.0 (Milenage/AES also BSD-3-Clause) | SoftSIM profile parsing, Milenage authentication |
 

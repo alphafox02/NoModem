@@ -15,9 +15,17 @@ set(c_srcs)
 foreach(f ${o2} ${o3} ${os})
   list(APPEND c_srcs "${f}.c")
 endforeach()
-set(dsp_srcs "${dsp}/fft/float/dsps_fft4r_fc32_aes3_.S" "${dsp}/fft/fixed/dsps_fft2r_sc16_aes3.S")
+# The vector kernels: esp-dsp's FFTs for the target (aes3: ESP32-S3, arp4: ESP32-S31) and, on the S3, ours
+# (PIE; pie_ref.c and msg3_real_encode.c run their C models elsewhere).
+if(CONFIG_IDF_TARGET_ESP32S3)
+  set(dsp_srcs "${dsp}/fft/float/dsps_fft4r_fc32_aes3_.S" "${dsp}/fft/fixed/dsps_fft2r_sc16_aes3.S")
+  set(pie_srcs "rotate_iq_words.S" "pie_pack.S" "pie_rotate.S")
+else()
+  set(dsp_srcs "${dsp}/fft/float/dsps_fft4r_fc32_arp4.S" "${dsp}/fft/fixed/dsps_fft2r_sc16_arp4.S")
+  set(pie_srcs)
+endif()
 
-idf_component_register(SRCS ${c_srcs} "rotate_iq_words.S" "pie_pack.S" "pie_rotate.S" ${dsp_srcs}
+idf_component_register(SRCS ${c_srcs} ${pie_srcs} ${dsp_srcs}
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "." "${tp}/srsran/include"
                        REQUIRES esp_sdr sdr_os)

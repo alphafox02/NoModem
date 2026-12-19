@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sdkconfig.h"
 #include "sdr_os.h"
 
 #include "srsran/phy/common/sequence.h"
@@ -161,11 +162,50 @@ int l20_shift(const struct esp_sdr_rx_span *span, int start)
 /* 4 outputs a group, 24 groups a cycle of 96 outputs / 125 inputs, 12 inputs a group (lte20_pie.S). */
 enum { rs_groups = 24, rs_inputs = 12, rs_words = 140 };
 
+#if CONFIG_IDF_TARGET_ESP32S3
 void l20_unpack_pie(uint32_t *words, int quads);
 const int16_t *l20_resamp_pie(const int16_t *x, int16_t *out, const int16_t *coef, const int32_t *step,
 			      int groups, int down);
 #define l20_unpack l20_unpack_pie
 #define l20_resamp l20_resamp_pie
+#else
+/* The C models of lte20_pie.S: the same arithmetic (40-bit sums as int64). */
+
+/* 4 * quads raw words (I 19:10, Q 9:0) become int16 I/Q pairs in place. */
+static void l20_unpack(uint32_t *words, int quads)
+{
+	for (int k = 0; k < 4 * quads; k++) {
+		const uint32_t w = words[k];
+		const uint16_t i = (uint16_t)((int32_t)(w << 12) >> 22), q = (uint16_t)((int32_t)(w << 22) >> 22);
+
+		words[k] = (uint32_t)q << 16 | i;
+	}
+}
+
+static int16_t sat16(int64_t v)
+{
+	return (int16_t)(v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v);
+}
+
+/* 4 outputs a group: 12 inputs (I, Q) times their 8 coefficients (outputs 0-3 x I, Q), summed, >> down, saturated.
+ * coef runs on through the groups; after group g x moves 48 bytes + step[g] (4 * advance - 48). Returns x after
+ * the last group. */
+static const int16_t *l20_resamp(const int16_t *x, int16_t *out, const int16_t *coef, const int32_t *step,
+				 int groups, int down)
+{
+	for (int g = 0; g < groups; g++) {
+		int64_t acc[8] = {0};
+
+		for (int j = 0; j < rs_inputs; j++, coef += 8) {
+			for (int lane = 0; lane < 8; lane++) acc[lane] += (int32_t)x[2 * j + (lane & 1)] * coef[lane];
+		}
+		for (int lane = 0; lane < 8; lane++) out[lane] = sat16(acc[lane] >> down);
+		out += 8;
+		x = (const int16_t *)((const uint8_t *)x + 4 * rs_inputs + step[g]);
+	}
+	return x;
+}
+#endif
 
 bool l20_resample(const struct esp_sdr_rx_span *span, int start, int l, int shift, int16_t *buf)
 {
@@ -195,11 +235,18 @@ bool l20_resample(const struct esp_sdr_rx_span *span, int start, int l, int shif
 
 /* FFT */
 
+/* esp-dsp's sc16 kernel for the target (aes3: ESP32-S3, arp4: ESP32-S31; lte_phy links it). */
+#if CONFIG_IDF_TARGET_ESP32S3
 extern int dsps_fft2r_sc16_aes3_(int16_t *data, int N, int16_t *w);
+#define l20_fft_sc16 dsps_fft2r_sc16_aes3_
+#else
+extern int dsps_fft2r_sc16_arp4_(int16_t *data, int N, int16_t *w);
+#define l20_fft_sc16 dsps_fft2r_sc16_arp4_
+#endif
 
 static void l20_fft(int16_t *buf)
 {
-	(void)dsps_fft2r_sc16_aes3_(buf, L20_NFFT, l20.w);
+	(void)l20_fft_sc16(buf, L20_NFFT, l20.w);
 }
 
 /* The FFT runs on the PHY worker's core while this one resamples the next symbol (the resampler kernel faults

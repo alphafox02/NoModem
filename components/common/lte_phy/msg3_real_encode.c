@@ -886,8 +886,10 @@ struct rb_rotation {
   uint32_t vector_step;
 };
 
+#if CONFIG_IDF_TARGET_ESP32S3
 extern void lte_ul_rotate_iq_words(uint32_t *words, unsigned groups, uint32_t *vectors,
                                    uint32_t step);
+#endif
 
 /* ee.cmul.s16 wraps: a unit-or-less step and a 32000 seed keep every product below 32767 for all shifts. */
 static const float rb_seed_scale = 32000.0f;
@@ -986,9 +988,13 @@ static __attribute__((noinline)) void rotate_iq_range(const struct rb_rotation *
   while (end - words >= 4) {
     unsigned groups = MIN((unsigned)(end - words) / 4U, max_groups);
     for (int i = 0; i < 4; ++i) vectors[i] = rb_phasor(phase + i * rotation->step, rb_seed_scale);
+#if CONFIG_IDF_TARGET_ESP32S3
     unsigned pie_groups = (groups - 1U) | 1U;
     lte_ul_rotate_iq_words(words, pie_groups, vectors, rotation->vector_step);
     if (pie_groups != groups) rotate_iq_words_c(words + 4U * pie_groups, 1, vectors, rotation->vector_step);
+#else
+    rotate_iq_words_c(words, groups, vectors, rotation->vector_step);
+#endif
     if (meter) shift_meter_chunk(meter, 4U * groups);
     words += 4 * groups;
     phase += (int)(4 * groups) * rotation->step;

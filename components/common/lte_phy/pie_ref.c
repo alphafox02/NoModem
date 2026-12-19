@@ -1,11 +1,19 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* PIE uplink kernels: coefficient table and C wrappers of pie_pack.S / pie_rotate.S (contracts in pie_kernels.h). */
+/* PIE uplink kernels: coefficient table and C wrappers of pie_pack.S / pie_rotate.S (contracts in pie_kernels.h).
+ * Targets without the ESP32-S3 vector unit run the same contracts in plain C (PIE_VECTOR 0). */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "sdkconfig.h"
 #include "pie_kernels.h"
 
 #define PIE_MIN(a, b) ((a) < (b) ? (a) : (b))
+
+#if CONFIG_IDF_TARGET_ESP32S3
+#define PIE_VECTOR 1
+#else
+#define PIE_VECTOR 0
+#endif
 
 /* Pack coefficient table: entry i serves a group of four DAC words whose first word is at phase 67 i mod 125
  * after sample k; word j at psi = phi + 48 j weighs 16384 - 131 (psi % 125) on sample k + psi / 125 and
@@ -28,6 +36,7 @@
   PIE_CTL(b), PIE_CTL(b + 1), PIE_CTL(b + 2), PIE_CTL(b + 3), PIE_CTL(b + 4), PIE_CTL(b + 5),   \
   PIE_CTL(b + 6), PIE_CTL(b + 7), PIE_CTL(b + 8), PIE_CTL(b + 9)
 
+#if PIE_VECTOR
 static const struct pie_pack_table pie_pack_table_flash = {
   .coef = { PIE_E10(0), PIE_E10(10), PIE_E10(20), PIE_E10(30), PIE_E10(40), PIE_E10(50),
             PIE_E10(60), PIE_E10(70), PIE_E10(80), PIE_E10(90), PIE_E10(100), PIE_E10(110),
@@ -37,6 +46,7 @@ static const struct pie_pack_table pie_pack_table_flash = {
            PIE_C10(60), PIE_C10(70), PIE_C10(80), PIE_C10(90), PIE_C10(100), PIE_C10(110),
            PIE_CTL(120), PIE_CTL(121), PIE_CTL(122), PIE_CTL(123), PIE_CTL(124), PIE_CTL(125) },
 };
+#endif
 
 static inline uint32_t pie_dac_word(const int16_t *td, unsigned pos)
 {
@@ -49,6 +59,12 @@ static inline uint32_t pie_dac_word(const int16_t *td, unsigned pos)
 
 void pie_pack_uplink_words_flash(const int16_t *td, unsigned input, uint32_t *dst, unsigned count)
 {
+#if !PIE_VECTOR
+  for (unsigned j = 0; j < count; j++) {
+    *dst++ = pie_dac_word(td, input);
+    input += PIE_RESAMP_DOWN;
+  }
+#else
   const struct pie_pack_table *table = &pie_pack_table_flash;
   while (count && ((uintptr_t)dst & 15U)) {
     *dst++ = pie_dac_word(td, input);
@@ -77,7 +93,43 @@ void pie_pack_uplink_words_flash(const int16_t *td, unsigned input, uint32_t *ds
     *dst++ = pie_dac_word(td, input);
     input += PIE_RESAMP_DOWN;
   }
+#endif
 }
+
+#if !PIE_VECTOR
+/* C models of the vector cores: ee.cmul.s16 keeps the 32-bit products' sum >> SAR as a wrapping int16. */
+static inline int16_t pie_cmul_part(int32_t sum, unsigned sar)
+{
+  return (int16_t)(uint16_t)(uint32_t)(sum >> sar);
+}
+
+void pie_power_core(const int16_t *x, unsigned n4, unsigned sar, int16_t max_out[8])
+{
+  for (int i = 0; i < 8; i++) max_out[i] = 0;
+  for (unsigned v = 0; v < n4; v++, x += 8) {
+    for (int lane = 0; lane < 4; lane++) {
+      const int32_t re = x[2 * lane], im = x[2 * lane + 1];
+      const int16_t p = pie_cmul_part(re * re + im * im, sar);
+      if (p > max_out[2 * lane]) max_out[2 * lane] = p;
+    }
+  }
+}
+
+void pie_rotate_core(const struct pie_rotate_job *job)
+{
+  const unsigned n = 16U * job->nblk + 4U * job->tail;
+  int16_t *x = job->x;
+  for (unsigned t = 0; t < n; t++) {
+    const uint32_t c = job->coarse[t / 16U];
+    const int32_t cr = (int16_t)c, ci = (int16_t)(c >> 16);
+    const int32_t fr = job->fine[2 * (t % 16U)], fi = job->fine[2 * (t % 16U) + 1];
+    const int32_t pr = pie_cmul_part(cr * fr - ci * fi, 15), pi = pie_cmul_part(cr * fi + ci * fr, 15);
+    const int32_t xr = x[2 * t], xi = x[2 * t + 1];
+    x[2 * t] = pie_cmul_part(xr * pr - xi * pi, job->sar);
+    x[2 * t + 1] = pie_cmul_part(xr * pi + xi * pr, job->sar);
+  }
+}
+#endif
 
 /* Power scan: max of (I^2 + Q^2) >> sar over n4 * 4 samples, 16-byte aligned x; the max >> sar must fit 15 bits. */
 static uint32_t pie_power_max(const int16_t *x, unsigned n4, unsigned sar)
@@ -134,8 +186,12 @@ static void pie_rotate_sc16(int16_t *x, unsigned n, float gain, float phase0, fl
 /* Zero n16 x 16 bytes at a 16-byte aligned p (vector stores on the S3, q0 scratch). */
 static inline void pie_zero(int16_t *p, unsigned n16)
 {
+#if PIE_VECTOR
   __asm__ volatile("ee.zero.q q0");
   for (unsigned i = 0; i < n16; i++) __asm__ volatile("ee.vst.128.ip q0, %0, 16" : "+r"(p) : : "memory");
+#else
+  memset(p, 0, 16U * n16);
+#endif
 }
 
 int pie_ul_symbol_sc16(const struct lte_ul_symbol *allocation, int sym_idx, float cfo_step,

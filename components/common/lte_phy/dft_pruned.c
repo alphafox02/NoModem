@@ -204,7 +204,15 @@ void dft_run(dft_ctx_t* ctx, const cplxf* in, cplxf* out, int inverse)
 #include "sdr_os.h"
 static float* g_w4r_ram;
 static float* w4r_ram(void){ if(!g_w4r_ram){ g_w4r_ram=sdr_malloc(sizeof(float)*4096); if(g_w4r_ram) memcpy(g_w4r_ram, espdsp_w4r, sizeof(float)*4096);} return g_w4r_ram?g_w4r_ram:(float*)espdsp_w4r; }
+/* esp-dsp's vector kernels: aes3 on the ESP32-S3, arp4 on the ESP32-S31 (its last argument is the twiddle step,
+ * table size / N). */
+#if CONFIG_IDF_TARGET_ESP32S3
 extern int dsps_fft4r_fc32_aes3_(float* data, int N, float* table, int table_size);
+#define FFT4R_1024(d) dsps_fft4r_fc32_aes3_((d), 1024, w4r_ram(), 2048)
+#else
+extern int dsps_fft4r_fc32_arp4_(float* data, int N, float* table, int wind_step);
+#define FFT4R_1024(d) dsps_fft4r_fc32_arp4_((d), 1024, w4r_ram(), 2048 / 1024)
+#endif
 /* base-4 digit reversal (log4(1024) = 5), in place. */
 static void bitrev4_1024(float* d)
 {
@@ -219,7 +227,7 @@ static void bitrev4_1024(float* d)
 }
 void fft1024_fwd(float* d)
 {
-  (void)dsps_fft4r_fc32_aes3_(d, 1024, w4r_ram(), 2048);
+  (void)FFT4R_1024(d);
   bitrev4_1024(d);
 }
 
@@ -249,14 +257,21 @@ static void bitrev1024_sc16(int16_t *d)
   }
 }
 
-/* esp-dsp's S3 sc16 kernel is linked in; we supply the two symbols it references (the flag is const: flash). */
+/* esp-dsp's S3 sc16 kernel is linked in; we supply the two symbols it references (the flag is const: flash).
+ * The ESP32-S31 kernel (arp4) references none. */
+#if CONFIG_IDF_TARGET_ESP32S3
 extern int dsps_fft2r_sc16_aes3_(int16_t* data, int N, int16_t* w);
+#define FFT2R_SC16(d, n, w) dsps_fft2r_sc16_aes3_((d), (n), (w))
 const uint8_t dsps_fft2r_sc16_initialized = 1;
 __attribute__((visibility("hidden"))) int dsp_is_power_of_two(int x) { return x > 0 && (x & (x - 1)) == 0; }
+#else
+extern int dsps_fft2r_sc16_arp4_(int16_t* data, int N, int16_t* w);
+#define FFT2R_SC16(d, n, w) dsps_fft2r_sc16_arp4_((d), (n), (w))
+#endif
 
 /* Forward 1024-pt FFT, in place, int16 interleaved, natural order in and out. */
 void fft1024_fwd_sc16(int16_t* d)
 {
-  (void)dsps_fft2r_sc16_aes3_(d, 1024, (int16_t*)w16_1024_table);
+  (void)FFT2R_SC16(d, 1024, (int16_t*)w16_1024_table);
   bitrev1024_sc16(d);
 }

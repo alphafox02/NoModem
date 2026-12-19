@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sdkconfig.h"
 #include "sdr_os.h"
 
 #include "srsran/phy/common/sequence.h"
@@ -203,8 +204,45 @@ static void vit_init(void)
 	}
 }
 
+#if CONFIG_IDF_TARGET_ESP32S3
 void l20_vit_pie(int16_t *m, const int16_t *y, int steps, uint8_t *trace, const int16_t *sign, int16_t *tmp);
 #define l20_vit l20_vit_pie
+#else
+/* The C model of l20_vit_pie (lte20_pie.S): the same saturating int16 arithmetic. */
+static int16_t vit_sat(int32_t v)
+{
+	return (int16_t)(v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v);
+}
+
+/* ACS over steps steps (even), metrics m -> tmp -> m; tmp: 96 int16 (64 metrics, 32 branch metrics). Trace: 64
+ * bytes a step, 0xff where the survivor came from the odd old state, new states 0..15, 32..47, 16..31, 48..63. */
+static void l20_vit(int16_t *m, const int16_t *y, int steps, uint8_t *trace, const int16_t *sign, int16_t *tmp)
+{
+	int16_t *const bm = tmp + 64;
+
+	for (int step = 0; step < steps; step++, y += 3, trace += 64) {
+		const int16_t *in = step & 1 ? tmp : m;
+		int16_t *out = step & 1 ? m : tmp;
+
+		for (int j = 0; j < 32; j++) {
+			const int16_t *sg = sign + 24 * (j / 8) + j % 8;
+
+			bm[j] = vit_sat(vit_sat(vit_sat(sg[0] * y[0]) + vit_sat(sg[8] * y[1])) + vit_sat(sg[16] * y[2]));
+		}
+		for (int j = 0; j < 32; j++) {
+			const int16_t even = in[2 * j], odd = in[2 * j + 1];
+			const int16_t lo0 = vit_sat(even + bm[j]), lo1 = vit_sat(odd - bm[j]);
+			const int16_t hi0 = vit_sat(even - bm[j]), hi1 = vit_sat(odd + bm[j]);
+			uint8_t *t = trace + (j >> 4) * 32 + (j & 15);
+
+			out[j] = lo1 > lo0 ? lo1 : lo0;
+			out[32 + j] = hi1 > hi0 ? hi1 : hi0;
+			t[0] = lo1 > lo0 ? 0xffU : 0U;
+			t[16] = hi1 > hi0 ? 0xffU : 0U;
+		}
+	}
+}
+#endif
 
 /* The longest word (format 2, 67 bits) runs one more step at the end: the kernel takes even counts. */
 enum { vit_wrap = 24, vit_steps = dci_max + 2 * vit_wrap + 1 };

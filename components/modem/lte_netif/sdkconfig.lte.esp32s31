@@ -1,0 +1,6 @@
+# sdkconfig.lte.esp32s31: the ESP32-S31's part of sdkconfig.lte. ESP-IDF reads it after sdkconfig.lte whenever
+# the target is esp32s31 (a defaults file's ".<target>" companion), so S31 projects add nothing themselves.
+CONFIG_IDF_TARGET="esp32s31"
+# clock: the timing code counts cycles at CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ (240 or 320); 320 gives the RISC-V
+# cores the headroom the S3's vector assembly gave
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y

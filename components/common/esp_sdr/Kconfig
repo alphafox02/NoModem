@@ -1,0 +1,12 @@
+menu "ESP-SDR radio (ESP32-S31)"
+    depends on IDF_TARGET_ESP32S31
+
+    config ESP_SDR_S31_PADS
+        string "Receive lane pads (16 GPIOs)"
+        default "0, 1, 2, 3, 21, 23, 25, 35, 36, 37, 38, 39, 40, 42, 43, 44"
+        help
+            The receiver's I/Q leaves the modem on 16 GPIO pads and is read back internally (PARLIO RX).
+            The pads are driven as outputs while the radio runs: nothing may be connected to them. The
+            default suits the ESP32-S31 Function CoreBoard (header pins only; Ethernet, USB, UART and audio
+            untouched). Comma-separated GPIO numbers, lanes 0 to 15.
+endmenu

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/* C-RNTI downlink: DCI 1A / DCI 2 search and the single-codeword PDSCH (TM2/TM4) on the 10 MHz cell.
+/* C-RNTI downlink: DCI 1A / 1 / 2 search and single-codeword PDSCH on the 10 MHz cell.
  * #included at the end of dl_rar.c to share its static helpers; not a translation unit. */
 #ifndef DL_RAR_INTERNAL
 #error "dl_crnti.c is compiled as part of dl_rar.c"
@@ -7,6 +7,9 @@
 
 enum {
 	crnti_1a_bits = CELL_DCI_1A_BITS + 16,
+	/* Format 1, FDD, 50 PRBs: allocation header, bitmap, MCS, PID, NDI, RV, TPC. */
+	crnti_1_payload = 1 + 17 + 5 + 3 + 1 + 2 + 2,
+	crnti_1_bits = crnti_1_payload + 16,
 	/* 50 PRB, 2 ports, FDD: 1 + 17 + 2 + 3 + 1 + 2 x 8 + 3 = 43 (not an ambiguous size, 36.212 5.3.3.1.5). */
 	crnti_2_payload = 1 + 17 + 2 + 3 + 1 + 2 * 8 + 3,
 	crnti_2_bits = crnti_2_payload + 16,
@@ -174,8 +177,40 @@ static int crnti_parse_2(const uint8_t *b, struct esp_sdr_dl_assignment *a)
 	return status;
 }
 
+static bool dci1_candidate(const float *candidate, int aggregation, const uint8_t *map,
+			   uint16_t rnti, uint8_t *bits, uint64_t *trace, const volatile bool *stop)
+{
+	float llr[3 * crnti_1_bits] = {0};
+	int index = 0;
+	for (int i = 0; i < aggregation * 72; i++) {
+		llr[map[index]] += candidate[i];
+		if (++index == 3 * crnti_1_bits) index = 0;
+	}
+	if (!tb_viterbi(llr, crnti_1_bits, bits, trace, true, stop)) return false;
+	return (dl_crc16(bits, crnti_1_payload) ^ dci_field(bits + crnti_1_payload, 16)) == rnti;
+}
+
+static int crnti_parse_1(const uint8_t *b, struct esp_sdr_dl_assignment *a)
+{
+	unsigned field = dci_field(b + 1, 17);
+	uint64_t mask = b[0] ? crnti_type1(field) : crnti_type0(field);
+	if (!mask) return 0;
+	*a = (struct esp_sdr_dl_assignment){
+		.format = ESP_SDR_DL_DCI_1, .mcs = dci_field(b + 18, 5),
+		.harq_pid = dci_field(b + 23, 3), .ndi = b[26],
+		.rv = dci_field(b + 27, 2), .tpc = dci_field(b + 29, 2),
+	};
+	crnti_set_prbs(a, mask);
+	return crnti_transport_block(a);
+}
+
+static inline int crnti_specific_bits(void)
+{
+	return g_dl_ports == 1 ? crnti_1_bits : crnti_2_bits;
+}
+
 struct crnti_location {
-	uint8_t cce, aggregation, formats; /* bit 0: 1A size, bit 1: DCI 2 size */
+	uint8_t cce, aggregation, formats; /* bit 0: 1A size, bit 1: UE-specific format 1 or 2 */
 	float score;
 };
 
@@ -187,7 +222,7 @@ struct crnti_result {
 
 struct crnti_search {
 	const float *soft;
-	uint8_t map1a[3 * crnti_1a_bits], map2[3 * crnti_2_bits];
+	uint8_t map1a[3 * crnti_1a_bits], specific_map[3 * crnti_2_bits];
 	uint16_t rnti;
 	struct { uint8_t location, format; } items[2 * crnti_max_locations];
 	unsigned count, nloc;
@@ -219,7 +254,7 @@ static unsigned crnti_locations(const float *soft, const float *energy, int ncce
 			const float *candidate = soft + cce * 72;
 			float best = 0.5f;
 			for (int f = 0; f < 2; f++) {
-				int coded = 3 * (f ? crnti_2_bits : crnti_1a_bits);
+				int coded = 3 * (f ? crnti_specific_bits() : crnti_1a_bits);
 				int repeats = aggregation * 72 - coded;
 				if (!(formats & (1U << f)) || repeats < 48) continue;
 				float dot = 0.0f, power = 0.0f;
@@ -245,14 +280,25 @@ static bool crnti_try(struct crnti_search *s, unsigned item, bool exact_only, in
 	const struct crnti_location *where = &s->locations[s->items[item].location];
 	const float *candidate = s->soft + 72 * where->cce;
 	uint8_t bits[crnti_2_bits];
-	bool dci2 = s->items[item].format == ESP_SDR_DL_DCI_2;
-	bool hit = dci2 ? dci2_candidate(candidate, where->aggregation, s->map2, s->rnti, bits,
-					 exact_only, s->trace[core], &s->found) :
-			  pdcch_candidate(candidate, where->aggregation, s->map1a, s->rnti, bits,
-					  exact_only, &s->found);
-	if (!hit) return false;
 	struct crnti_result *r = &s->result[core];
-	r->status = dci2 ? crnti_parse_2(bits, &r->info) : crnti_parse_1a(bits, &r->info);
+	switch (s->items[item].format) {
+	case ESP_SDR_DL_DCI_1:
+		/* The hard checks are specific to the 43- and 59-bit codewords. */
+		if (exact_only || !dci1_candidate(candidate, where->aggregation, s->specific_map,
+						   s->rnti, bits, s->trace[core], &s->found)) return false;
+		r->status = crnti_parse_1(bits, &r->info);
+		break;
+	case ESP_SDR_DL_DCI_2:
+		if (!dci2_candidate(candidate, where->aggregation, s->specific_map, s->rnti, bits,
+				    exact_only, s->trace[core], &s->found)) return false;
+		r->status = crnti_parse_2(bits, &r->info);
+		break;
+	default:
+		if (!pdcch_candidate(candidate, where->aggregation, s->map1a, s->rnti, bits,
+				     exact_only, &s->found)) return false;
+		r->status = crnti_parse_1a(bits, &r->info);
+		break;
+	}
 	if (r->status == 0) return false; /* DCI 0 or no PDSCH: keep searching */
 	r->info.cce = where->cce;
 	r->info.aggregation = where->aggregation;
@@ -276,7 +322,8 @@ static void crnti_find_odd(void *arg)
 
 static void crnti_search_run(struct crnti_search *s)
 {
-	/* Candidate order: repetition-confirmed locations first, DCI 2 before 1A. */
+	/* Candidate order: repetition-confirmed locations first, UE-specific format before 1A. */
+	const int specific = g_dl_ports == 1 ? ESP_SDR_DL_DCI_1 : ESP_SDR_DL_DCI_2;
 	struct crnti_location *loc = s->locations;
 	const unsigned nloc = s->nloc;
 	for (unsigned i = 1; i < nloc; i++) {
@@ -290,7 +337,7 @@ static void crnti_search_run(struct crnti_search *s)
 		for (int f = 1; f >= 0; f--) {
 			if (loc[i].formats & (1U << f)) {
 				s->items[s->count].location = (uint8_t)i;
-				s->items[s->count++].format = f ? ESP_SDR_DL_DCI_2 : ESP_SDR_DL_DCI_1A;
+				s->items[s->count++].format = f ? specific : ESP_SDR_DL_DCI_1A;
 			}
 		}
 	}
@@ -413,7 +460,10 @@ static void crnti_second_control16(void *arg)
 
 static inline bool crnti_data_re(int subframe, int symbol, int k)
 {
-	if (pdsch_has_crs(symbol) && k % 3 == PCI % 3) return false;
+	if (pdsch_has_crs(symbol)) {
+		int shift = (PCI + (symbol % 7 ? 3 : 0)) % 6;
+		if (g_dl_ports == 1 ? k % 6 == shift : k % 3 == PCI % 3) return false;
+	}
 	return !(pdsch_has_central_signals(subframe, symbol) && k >= 22 * 12 && k < 28 * 12);
 }
 
@@ -451,6 +501,7 @@ static __attribute__((noinline)) int crnti_channel(const struct crnti_pdsch *p, 
 	float *scratch = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
 	if (!grid || !hits || !raw || !ref || !scratch) return -ENOMEM;
 	static const int8_t symbols[4] = {0, 4, 7, 11};
+	const int ports = g_dl_ports == 1 ? 1 : 2;
 	bool have[4] = {true, false, false, false};
 	memcpy(raw, control->h0, sizeof(cplxf) * NCRS);
 	memcpy(raw + NCRS, control->h1, sizeof(cplxf) * NCRS);
@@ -462,7 +513,7 @@ static __attribute__((noinline)) int crnti_channel(const struct crnti_pdsch *p, 
 		crs_ref(2 * p->subframe + l / 7, lp, lp ? 1 : 0, ref, kpos, scratch);
 		const int16_t *crs = p->crs + 2 * 2 * NCRS * crnti_crs_slot(l);
 		int shift0 = ((lp ? 3 : 0) + PCI % 6) % 6, shift1 = ((lp ? 0 : 3) + PCI % 6) % 6;
-		for (int port = 0; port < 2; port++) {
+		for (int port = 0; port < ports; port++) {
 			for (int i = 0; i < NCRS; i++) {
 				int k = kpos[i] - shift0 + (port ? shift1 : shift0);
 				int j = (k - PCI % 3) / 3;
@@ -475,7 +526,7 @@ static __attribute__((noinline)) int crnti_channel(const struct crnti_pdsch *p, 
 	cplxf drift = 0;
 	for (int c = 0; c < 2; c++) {
 		if (!have[c] || !have[c + 2]) continue;
-		for (int i = 0; i < 2 * NCRS; i++) drift += raw[2 * (c + 2) * NCRS + i] * conjf(raw[2 * c * NCRS + i]);
+		for (int i = 0; i < ports * NCRS; i++) drift += raw[2 * (c + 2) * NCRS + i] * conjf(raw[2 * c * NCRS + i]);
 	}
 	*omega = cabsf(drift) > 0.0f ? cargf(drift) / 7.0f : 0.0f;
 	memset(grid, 0, sizeof(cplxf) * 2 * 2 * NCRS);
@@ -484,7 +535,7 @@ static __attribute__((noinline)) int crnti_channel(const struct crnti_pdsch *p, 
 		if (!have[c]) continue;
 		int lp = symbols[c] % 7;
 		cplxf derotate = cexpf(-I * *omega * (float)symbols[c]);
-		for (int port = 0; port < 2; port++) {
+		for (int port = 0; port < ports; port++) {
 			int shift = ((lp ? 3 : 0) + (port ? 3 : 0) + PCI % 6) % 6;
 			for (int i = 0; i < NCRS; i++) {
 				int j = (6 * i + shift - PCI % 3) / 3;
@@ -493,7 +544,7 @@ static __attribute__((noinline)) int crnti_channel(const struct crnti_pdsch *p, 
 			}
 		}
 	}
-	for (int port = 0; port < 2; port++) {
+	for (int port = 0; port < ports; port++) {
 		cplxf *g = grid + port * 2 * NCRS;
 		const uint8_t *n = hits + port * 2 * NCRS;
 		int previous = -1;
@@ -878,7 +929,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 			  (uint64_t *)(ws + NFFT * sizeof(cplxf)) + 3 * crnti_2_bits},
 	};
 	pdcch_rate_map(search->map1a);
-	crnti_rate_map(search->map2, crnti_2_bits);
+	crnti_rate_map(search->specific_map, crnti_specific_bits());
 	search->nloc = crnti_locations(soft, front->energy, ncce, y, search->locations);
 	crnti_search_run(search);
 	const struct crnti_result *hit = search->result[0].valid ? &search->result[0] :
@@ -957,7 +1008,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	if (!d) return -ENOMEM;
 	*d = (struct crnti_demap){
 		.p = &p, .h0 = h0, .h1 = h1, .modulation = info->modulation,
-		.diversity = info->format == ESP_SDR_DL_DCI_1A || info->precoding == 0,
+		.diversity = g_dl_ports != 1 && (info->format == ESP_SDR_DL_DCI_1A || info->precoding == 0),
 		.position = 128, .jp = nrows * (24 * info->rv + 2), .E = E, .K_p = K_p,
 		.nrows = nrows, .ndummy = K_p - outlen / 3 > 0 ? K_p - outlen / 3 : 0, .Ncb = Ncb,
 		.wb = wb,
@@ -965,7 +1016,12 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	ret = crnti_channel(&p, control, h0, h1, &d->omega);
 	if (ret) return ret;
 	float mean = 0.0f;
-	if (!d->diversity) {
+	if (g_dl_ports == 1) {
+		/* One layer, no SFBC or TPMI. The demapper equalises each RE with its own h0. */
+		for (int s = 0; s < p.nsc; s++) {
+			mean += crealf(h0[s]) * crealf(h0[s]) + cimagf(h0[s]) * cimagf(h0[s]);
+		}
+	} else if (!d->diversity) {
 		/* 36.211 6.3.4.2.3: one layer on two ports, W = [1, w] / sqrt2. */
 		static const cplxf tpmi[4] = {1.0f, -1.0f, I, -I};
 		const cplxf w = tpmi[info->precoding - 1];
@@ -1062,6 +1118,25 @@ int esp_sdr_dl_crnti_from_capture(const uint32_t *words, int count, int start, u
 				  uint16_t rnti, uint8_t *out, size_t cap,
 				  struct esp_sdr_dl_assignment *info)
 {
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* A full capture occupies bank 0 and part of bank 1. During connected
+	 * listening there is no staged UL. Use independent RX scratch for the
+	 * compact grid and turbo, and bank 2 for the control and FFT arena. */
+	if (words == esp_sdr_rx_burst_words() && count > 0 && count <= (int)ESP_SDR_SAMPLES_MAX) {
+		size_t n, capacity;
+		uint32_t *bank = esp_sdr_tx_loop_buf(2, &n);
+		uint32_t *scratch = esp_sdr_rx_capture_scratch(&capacity);
+		if (bank && scratch && (uintptr_t)bank >= (uintptr_t)(words + count)) {
+			struct pusch_workspace saved = pusch_arena_exchange((struct pusch_workspace){
+				.data = (uint8_t *)bank, .capacity = n * sizeof(*bank),
+			});
+			int ret = esp_sdr_dl_crnti_decode(words, count, start, subframe, rnti, out, cap,
+							  info, scratch, capacity * sizeof(*scratch));
+			pusch_arena_exchange(saved);
+			return ret;
+		}
+	}
+#endif
 	void *workspace = NULL;
 	size_t size = 0;
 	workspace = crnti_bank_workspace(words, count, &size);

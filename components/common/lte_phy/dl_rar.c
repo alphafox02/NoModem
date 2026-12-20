@@ -51,6 +51,7 @@ static int g_pci = -1;
 void esp_sdr_dl_set_pci(int pci) { g_pci = pci; }
 int esp_sdr_dl_get_pci(void) { return g_pci; }
 
+
 #define NCRS 100                 /* 2 per PRB * 50 */
 #define MAXPRB 110
 
@@ -288,6 +289,7 @@ struct dl_control_crs {
 	srsran_tdec_t *decoder;
 	struct pusch_workspace turbo_workspace;
 	int first_cached_symbol;
+	bool preserve_rx_span;
 };
 
 static cplxf crs_interp(const cplxf *h, int off, int k);
@@ -318,7 +320,9 @@ static int pdsch_qpsk_bits(int subframe, int cfi, int rb_start, int nprb)
 	int elements = 0;
 	for (int l = cfi; l < NSYM; l++) {
 		int mapped_prbs = nprb - (pdsch_has_central_signals(subframe, l) ? center_prbs : 0);
-		elements += mapped_prbs * (pdsch_has_crs(l) ? 8 : 12);
+		/* A CRS symbol loses 4 REs/PRB to two ports' pilots, but only 2 on a single-antenna cell. */
+		int crs_data_re = cell_ports == 1 ? 10 : 8;
+		elements += mapped_prbs * (pdsch_has_crs(l) ? crs_data_re : 12);
 	}
 	return 2 * elements;
 }
@@ -448,13 +452,26 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 			grid = td;
 		}
 		int first = -1;
+		/* CRS REs carry no data. Two ports occupy both pilot shifts (kabs % 3 == PCI % 3); a single-antenna cell
+		 * occupies only port 0, whose shift is PCI % 6 in symbols 0/7 but (PCI + 3) % 6 in symbols 4/11, so its
+		 * port-1 positions are data and must be kept. */
+		const int p0_shift = (l % 7 == 0) ? (PCI % 6) : ((PCI + 3) % 6);
 		for (int sc=0; sc<nsc; sc++){
 			int kabs = sc0 + sc;
 			if (central && kabs >= 22 * 12 && kabs < 28 * 12) continue;
-			if (is_crs && (kabs % 3) == (PCI % 3)) continue;
+			if (is_crs && (cell_ports == 1 ? (kabs % 6) == p0_shift : (kabs % 3) == (PCI % 3))) continue;
 			float bits[4];
 			int nbits = 2;
-			if (control) {
+			if (control && cell_ports == 1) {
+				/* Single antenna: equalise each RE with port 0's channel at its own subcarrier. The SFBC
+				 * pair decode would misread a cell that never transmit-diversity-coded these REs. */
+				cplxf h = crs_interp(control->h0, PCI % 6, kabs);
+				float p = crealf(h) * crealf(h) + cimagf(h) * cimagf(h);
+				cplxf ih = p > 1e-9f ? conjf(h) / p : 0;
+				cplxf y = grid_at(grid, kabs);
+				bits[0] = crealf(y) * crealf(ih) - cimagf(y) * cimagf(ih);
+				bits[1] = crealf(y) * cimagf(ih) + cimagf(y) * crealf(ih);
+			} else if (control) {
 				if (first < 0) {
 					first = kabs;
 					continue;
@@ -711,12 +728,16 @@ static const uint8_t (*dl_sync_crs_quarters(void))[2][NCRS - 1]
 	static uint8_t table[20][2][NCRS - 1];
 	static int built_pci = -1;
 	if (built_pci == (int)PCI) return table;
-	float *buf = malloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8) + sizeof(cplxf) * NCRS);
+	/* Transient scratch for the one-time build: borrow the PUSCH arena (scalar-safe, ~15 KB free here) rather than
+	 * the general heap, which is too fragmented to spare ~3 KB once Wi-Fi is up. LIFO rewind keeps the caller's
+	 * live arena allocations (td/pr/pim) intact. */
+	size_t scratch_mark = pusch_arena_mark();
+	float *buf = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8) + (sizeof(cplxf) + sizeof(int)) * NCRS);
 	if (!buf) return NULL;
 	for (int ns = 0; ns < 20; ns++) {
 		for (int li = 0; li < 2; li++) crs_quarters(ns, li, table[ns][li], (cplxf *)(buf + 2 * MAXPRB + 2 * NCRS + 8), buf);
 	}
-	free(buf);
+	pusch_arena_rewind(scratch_mark);
 	built_pci = (int)PCI;
 	return table;
 }
@@ -972,8 +993,8 @@ int esp_sdr_rar_from_ra_capture(const uint32_t *words, int n, int start, int sub
 	int cfi = 0;
 	struct esp_sdr_rar_dl_grant grant;
 	struct dl_control_crs control = {0};
-	if (pdcch_dl_grant(words, n, start, subframe, &cfi, rnti, &grant, &control) != 1 ||
-	    (size_t)(grant.K / 8) > out_size) {
+	const int grant_ret = pdcch_dl_grant(words, n, start, subframe, &cfi, rnti, &grant, &control);
+	if (grant_ret != 1 || (size_t)(grant.K / 8) > out_size) {
 		return 0;
 	}
 	if (cfi == 0) cfi = 2;
@@ -982,6 +1003,17 @@ int esp_sdr_rar_from_ra_capture(const uint32_t *words, int n, int start, int sub
 	/* Start with a prefix: a CRC-valid receive can finish early. */
 	int prefix = 2 * (grant.K + 4);
 	if (grant.rv != 0 || prefix > e) prefix = e;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* On a strong link, the first two data symbols can carry enough for a CRC-valid RAR. Try them before
+	 * demodulating more symbols. Keep the regular prefix and full PDSCH passes for weaker receptions. */
+	const int short_prefix = (5 * (grant.K + 4) / 4) & ~1;
+	if (grant.rv == 0 && short_prefix < prefix) {
+		int ret = pdsch_decode(words, n, start, subframe, grant.rb_start, grant.nprb, grant.rv,
+				       cfi, cinit, grant.K, short_prefix, out, &ok, &control);
+		if (ret == 0 && ok) return grant.K / 8 - (int)ESP_SDR_RAR_CRC_BYTES;
+		ok = 0;
+	}
+#endif
 	int ret = pdsch_decode(words, n, start, subframe, grant.rb_start, grant.nprb, grant.rv,
 			       cfi, cinit, grant.K, prefix, out, &ok, &control);
 	if (ret == 0 && !ok && prefix < e) {
@@ -1018,7 +1050,10 @@ static void control_channel_crs_at(struct grid_ref td, int sf, int lp, cplxf *hp
 		cplxf rx1 = grid_ref_at(td, kp[i] - shift0 + shift1);
 		float a = crealf(ref[i]), b = cimagf(ref[i]);
 		hp0[i] = CMPLXF(crealf(rx0) * a + cimagf(rx0) * b, cimagf(rx0) * a - crealf(rx0) * b);
-		hp1[i] = CMPLXF(crealf(rx1) * a + cimagf(rx1) * b, cimagf(rx1) * a - crealf(rx1) * b);
+		/* A single-antenna cell has no port-1 pilot; a zero h1 makes the SFBC solve collapse to single-antenna
+		 * equalisation (d = conj(h0) r / |h0|^2), which is what such a cell actually sent. */
+		hp1[i] = cell_ports == 1 ? CMPLXF(0.0f, 0.0f)
+					 : CMPLXF(crealf(rx1) * a + cimagf(rx1) * b, cimagf(rx1) * a - crealf(rx1) * b);
 	}
 }
 
@@ -1051,13 +1086,25 @@ static int pcfich_from_grid(struct grid_ref td, const cplxf *hp0, const cplxf *h
 	if (m != 16) return -20;
 	/* SFBC decode pairs: r0 = h0 d0 - h1 conj(d1), r1 = h0 d1 + h1 conj(d0) (scaled 1/sqrt2) */
 	float soft[32];
-	for (int p = 0; p < 8; p++) {
-		const int a = ks[2 * p], b = ks[2 * p + 1];
-		if (FOUR_PORTS)
-			sfbc_fstd(grid_ref_at(td, a), grid_ref_at(td, b), hp0, hp1, a, b, p & 1, soft + 4 * p, true);
-		else
-			sfbc_pair_samples(grid_ref_at(td, a), grid_ref_at(td, b), hp0, hp1, a, b,
-					  soft + 4 * p, true);
+	if (cell_ports == 1) {
+		/* Single antenna: matched-filter each RE with port 0's channel at its own subcarrier (soft[2i,2i+1]
+		 * mirrors the pair layout, so the descramble and correlation below are unchanged). */
+		for (int i = 0; i < 16; i++) {
+			const int k = ks[i];
+			cplxf h = crs_interp(hp0, off0, k);
+			cplxf y = grid_ref_at(td, k);
+			soft[2 * i] = crealf(h) * crealf(y) + cimagf(h) * cimagf(y);	/* Re(conj(h) y) */
+			soft[2 * i + 1] = crealf(h) * cimagf(y) - cimagf(h) * crealf(y);	/* Im(conj(h) y) */
+		}
+	} else {
+		for (int p = 0; p < 8; p++) {
+			const int a = ks[2 * p], b = ks[2 * p + 1];
+			if (FOUR_PORTS)
+				sfbc_fstd(grid_ref_at(td, a), grid_ref_at(td, b), hp0, hp1, a, b, p & 1, soft + 4 * p, true);
+			else
+				sfbc_pair_samples(grid_ref_at(td, a), grid_ref_at(td, b), hp0, hp1, a, b,
+						  soft + 4 * p, true);
+		}
 	}
 	/* descramble: c_init = (ns/2 + 1)(2 PCI + 1) 2^9 + PCI */
 	srsran_sequence_state_t st;
@@ -1321,6 +1368,9 @@ struct ul_control_grid {
 	bool pending;
 	size_t second_mark;   /* arena mark before `second`, if it may be compacted in place */
 	uint32_t deadline;    /* sdr_cycles32() limit for the soft search, 0 for none */
+	/* Optional 16-byte-aligned home for the soft bits, used when they fit (else the arena). */
+	float *soft;
+	size_t soft_bytes;
 };
 
 static inline struct grid_ref control_first(const struct ul_control_grid *grid)
@@ -1429,7 +1479,8 @@ static void pdcch_front_materialise(struct pdcch_front *front)
 static int pdcch_front_run(struct pdcch_front *front, const uint32_t *words, int n, int start,
 			   struct ul_control_grid *grid)
 {
-	front->soft = pusch_arena_alloc(sizeof(float) * front->nregs * 8);
+	const size_t soft_bytes = sizeof(float) * front->nregs * 8;
+	front->soft = grid->soft && grid->soft_bytes >= soft_bytes ? grid->soft : pusch_arena_alloc(soft_bytes);
 	bool compact_second = !front->soft && grid->second && grid->second_mark;
 	if (compact_second) {
 		control_join(grid);
@@ -1524,6 +1575,26 @@ static __attribute__((noipa)) /* keeps the measured code */ int phich_from_captu
 int esp_sdr_phich_ack(const uint32_t *words, int n, int start, int subframe,
 		      unsigned rb_start, float *correlation)
 {
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* At the NACK check the prediction has already been restored or discarded.
+	 * Only the capture prefix is live in RX scratch. The post-TX ACK instead
+	 * arrives in the default burst bank. Keep the FFT and CRS arrays in aligned
+	 * DRAM in both cases, away from the staged PUSCH and the slow RTC arena. */
+	size_t capacity;
+	uint32_t *bank = esp_sdr_rx_capture_scratch(&capacity);
+	const size_t prefix = ROUND_UP((size_t)n, 4U);
+	const size_t required = sizeof(cplxf) * (NFFT + NCRS) +
+				sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8);
+	if (bank && n > 0 && prefix <= capacity && (capacity - prefix) * sizeof(*bank) >= required &&
+	    (words == bank || words == esp_sdr_rx_burst_words())) {
+		struct pusch_workspace saved = pusch_arena_exchange((struct pusch_workspace){
+			.data = (uint8_t *)(bank + prefix), .capacity = (capacity - prefix) * sizeof(*bank),
+		});
+		int ack = phich_from_capture(words, n, start, subframe, rb_start, correlation, 0, NULL, NULL);
+		pusch_arena_exchange(saved);
+		return ack;
+	}
+#endif
 	return phich_from_capture(words, n, start, subframe, rb_start, correlation, 0, NULL, NULL);
 }
 
@@ -2004,11 +2075,61 @@ static void demod_second_control_symbol(void *arg)
 	demod_full_symbol(job->words, job->count, job->start, 1, job->grid, true);
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+/* The S31's arena is in RTC RAM, where each access stalls for about half a microsecond: there a float grid
+ * cost 6 ms a symbol. The int16 grid is the FFT's DRAM bounce buffer instead (FFTs on it run in place), and the
+ * soft bits go into RX scratch when it has room between the capture and a staged PUSCH prediction. */
+static int ul_grant_from_capture_dram(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
+				      struct esp_sdr_ul_grant *grant, uint32_t deadline)
+{
+	size_t capacity;
+	uint32_t *bank = esp_sdr_rx_capture_scratch(&capacity);
+	const size_t top = capacity - msg3_real_prediction_words();
+	size_t low = 0;
+	if (words == bank) {
+		low = ROUND_UP((size_t)n, 4U);
+	} else if ((uintptr_t)words - (uintptr_t)bank < capacity * sizeof(*bank)) {
+		low = top; /* a capture elsewhere in the bank: no room */
+	}
+	struct ul_control_grid grid = {.deadline = deadline};
+	if (bank && low < top) {
+		grid.soft = (float *)(bank + low);
+		grid.soft_bytes = (top - low) * sizeof(*bank);
+	}
+	/* The channel estimate's work arrays die before the soft bits are gathered: they share the space. */
+	enum { ref_bytes = sizeof(cplxf) * NCRS, scratch_bytes = sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8) };
+	_Static_assert(ref_bytes % 16 == 0, "scratch alignment");
+	cplxf *ref;
+	float *scratch;
+	pusch_arena_reset();
+	if (grid.soft_bytes >= ref_bytes + scratch_bytes) {
+		ref = (cplxf *)grid.soft;
+		scratch = (float *)((uint8_t *)grid.soft + ref_bytes);
+	} else {
+		ref = pusch_arena_alloc(ref_bytes);
+		scratch = pusch_arena_alloc(scratch_bytes);
+		if (!ref || !scratch) return -ENOMEM;
+	}
+
+	struct dl_control_crs control;
+	grid.first16 = fft1024_sc16_bounce_take();
+	demod_fast16(words, n, start, 0, grid.first16);
+	control_channel_crs_ref((struct grid_ref){.s = grid.first16}, subframe, control.h0, control.h1, ref,
+				scratch);
+	int ret = cell_ul_dci_from_grid(words, n, start, subframe, rnti, &grid, &control, grant);
+	fft1024_sc16_bounce_give();
+	return ret;
+}
+#endif
+
 int esp_sdr_ul_grant_from_capture_until(const uint32_t *words, int n, int start, int subframe,
 					uint16_t rnti, struct esp_sdr_ul_grant *grant,
 					uint32_t deadline)
 {
 	if (PCI != CELL_TAB_PCI || subframe < 0 || subframe >= 10) return -EINVAL;
+#if CONFIG_IDF_TARGET_ESP32S31
+	return ul_grant_from_capture_dram(words, n, start, subframe, rnti, grant, deadline);
+#endif
 
 	const size_t grid_bytes = sizeof(cplxf) * NFFT;
 	pusch_arena_reset();
@@ -2019,6 +2140,7 @@ int esp_sdr_ul_grant_from_capture_until(const uint32_t *words, int n, int start,
 	if (!fft || !ref || !scratch) return -ENOMEM;
 
 	struct ul_control_grid grid = {.first = fft, .deadline = deadline};
+#if !CONFIG_IDF_TARGET_ESP32S31
 	const size_t mark = pusch_arena_mark();
 	cplxf *second = pusch_arena_alloc(grid_bytes);
 	struct ul_control_fft_job job = {.words = words, .count = n, .start = start, .grid = second};
@@ -2030,6 +2152,9 @@ int esp_sdr_ul_grant_from_capture_until(const uint32_t *words, int n, int start,
 		grid.second = second;
 		grid.second_mark = mark;
 	}
+#endif
+	/* On the S31, a second full grid in the RTC arena would share the first FFT's DRAM bounce buffer.
+	 * Decode the CFI from symbol zero and let the front end compute any additional symbols in sequence. */
 	demod_full_symbol(words, n, start, 0, fft, true);
 	control_channel_crs(fft, subframe, control.h0, control.h1, ref, scratch);
 	control_join(&grid);
@@ -2072,6 +2197,17 @@ static void pdsch_prefetch_fft(void *argument)
 static bool submit_prefetch_fft(struct pdsch_fft_job *job, bool common)
 {
 	if (sdr_phy_worker_start() != 0) return false;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* A full burst in S31 RX bank 0 extends into TX bank 1. Use the independent RX scratch for the two FFTs
+	 * so prefetch cannot overwrite the current burst or the other queued RAR in TX memory. */
+	(void)common;
+	size_t capacity;
+	uint32_t *scratch = esp_sdr_rx_capture_scratch(&capacity);
+	if (!scratch || capacity < 4 * NFFT ||
+	    (uintptr_t)job->words - (uintptr_t)scratch < capacity * sizeof(*scratch)) return false;
+	job->grid[0] = (cplxf *)scratch;
+	job->grid[1] = job->grid[0] + NFFT;
+#else
 	size_t len1, len2;
 	uint32_t *bank1 = esp_sdr_tx_loop_buf(1, &len1);
 	uint32_t *bank2 = esp_sdr_tx_loop_buf(2, &len2);
@@ -2088,6 +2224,7 @@ static bool submit_prefetch_fft(struct pdsch_fft_job *job, bool common)
 		job->grid[0] = (cplxf *)bank1;
 		job->grid[1] = job->grid[0] + NFFT;
 	}
+#endif
 	return job->grid[1] && sdr_phy_worker_submit_if_idle(pdsch_prefetch_fft, job);
 }
 #endif
@@ -2122,6 +2259,10 @@ static int pdcch_dl_grant(const uint32_t *words, int n, int start, int subframe,
 	/* Start the two likely data symbols while CPU0 decodes PCFICH (still valid if the CFI changes). */
 	struct pdsch_fft_job job = {.words = words, .n = n, .start = start, .symbol = 2};
 	bool early_rar = common && rnti != 0xffff;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* Prefetch both symbols needed by the short-prefix RAR pass when the CFI is one. */
+	if (early_rar) job.symbol = 1;
+#endif
 	bool submitted = early_rar && submit_prefetch_fft(&job, common);
 	if (FOUR_PORTS) { /* ports 2 and 3 first: their CRS are in symbol 1 */
 		demod_full_symbol(words, n, start, 1, fft, true);
@@ -2142,7 +2283,7 @@ static int pdcch_dl_grant(const uint32_t *words, int n, int start, int subframe,
 		if (submitted) sdr_phy_worker_join();
 		return -ENOMEM;
 	}
-	if (!early_rar) {
+	if (!early_rar && !control->preserve_rx_span) {
 		job.symbol = control_symbols;
 		submitted = submit_prefetch_fft(&job, common);
 	}
@@ -2201,6 +2342,15 @@ DL_COLD int esp_sdr_si_from_capture(const uint32_t *words, int n, int start, int
 	struct esp_sdr_rar_dl_grant grant;
 	int cfi = 0;
 	int ret = pdcch_dl_grant(words, n, start, sf, &cfi, rnti, &grant, &control);
+	const int announced = cfi;
+	/* A misread PCFICH hides the DCI behind the wrong control region. SI is not time-critical, so when the
+	 * announced CFI finds no DCI, try the other sizes: the SI-RNTI-masked DCI CRC and then the PDSCH CRC
+	 * reject a wrong one. */
+	for (int alt = 1; ret == 0 && alt <= 3; alt++) {
+		if (alt == announced) continue;
+		cfi = alt;
+		ret = pdcch_dl_grant(words, n, start, sf, &cfi, rnti, &grant, &control);
+	}
 	if (ret != 1 || !cfi) return ret < 0 ? ret : 0;
 	if ((size_t)(grant.K / 8) > capacity) return -ENOSPC;
 	uint32_t cinit = (uint32_t)rnti * 16384U + (uint32_t)sf * 512U + (uint32_t)PCI;
@@ -2229,14 +2379,14 @@ static struct pusch_workspace msg4_turbo_workspace(const uint32_t *words)
 	return (struct pusch_workspace){0};
 }
 
-int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
-			      uint8_t *out, size_t out_size, int *grant_cce)
+static int msg4_from_capture(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
+			     uint8_t *out, size_t out_size, int *grant_cce, bool preserve_rx_span)
 {
 	*grant_cce = -1;
 	if (rnti < 0x000b || rnti > 0xfff3 || start < -6000 || start > 9000) {
 		return -EINVAL;
 	}
-	struct dl_control_crs control = {0};
+	struct dl_control_crs control = {.preserve_rx_span = preserve_rx_span};
 	struct esp_sdr_rar_dl_grant grant;
 	int cfi = 0;
 	int rc = pdcch_dl_grant(words, n, start, subframe, &cfi, rnti, &grant, &control);
@@ -2247,7 +2397,7 @@ int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subfr
 	if ((size_t)(grant.K / 8) > out_size) {
 		return -ENOSPC;
 	}
-	if (grant.K / 8 > 48) control.turbo_workspace = msg4_turbo_workspace(words);
+	if (!preserve_rx_span && grant.K / 8 > 48) control.turbo_workspace = msg4_turbo_workspace(words);
 	uint32_t cinit = (uint32_t)rnti * 16384U + (uint32_t)subframe * 512U + (uint32_t)PCI;
 	int bits = pdsch_qpsk_bits(subframe, cfi, grant.rb_start, grant.nprb);
 	int prefix = 2 * (grant.K + 4);
@@ -2264,6 +2414,20 @@ int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subfr
 	}
 	return rc < 0 ? rc : crc ? grant.K / 8 - ESP_SDR_RAR_CRC_BYTES : 0;
 }
+
+int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
+			      uint8_t *out, size_t out_size, int *grant_cce)
+{
+	return msg4_from_capture(words, n, start, subframe, rnti, out, out_size, grant_cce, false);
+}
+
+#if CONFIG_IDF_TARGET_ESP32S31
+int esp_sdr_msg4_from_span_segment(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
+				   uint8_t *out, size_t out_size, int *grant_cce)
+{
+	return msg4_from_capture(words, n, start, subframe, rnti, out, out_size, grant_cce, true);
+}
+#endif
 
 #if CONFIG_LTE_PHY_ANY_CELL
 /* 4 ports: SFBC-FSTD (36.211 6.3.4.3), the pairs alternate between ports 0/2 and 1/3 (2 and 3 from symbol 8). Tried

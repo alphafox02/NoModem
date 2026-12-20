@@ -23,6 +23,10 @@ void dft_run(dft_ctx_t *ctx, const cplxf *in, cplxf *out, int inverse);
 void fft1024_fwd(float *data);
 void fft1024_fwd_sc16(int16_t *data);
 #if !CONFIG_IDF_TARGET_ESP32S3
+/* The sc16 FFT's 16-byte-aligned DRAM bounce buffer (2048 int16), held until given back. While it is held, call
+ * fft1024_fwd_sc16() only on aligned DRAM (in place, no bounce): anything else would wait for it forever. */
+int16_t *fft1024_sc16_bounce_take(void);
+void fft1024_sc16_bounce_give(void);
 /* Words at the top of the RX capture scratch that a staged PUSCH prediction may occupy. */
 size_t msg3_real_prediction_words(void);
 #endif

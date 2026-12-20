@@ -7,6 +7,9 @@
 #include <complex.h>
 
 #include "lte_phy_internal.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "esp_memory_utils.h"
+#endif
 
 #define malloc(n) pusch_arena_alloc((uint32_t)(n))
 
@@ -269,9 +272,41 @@ extern int dsps_fft2r_sc16_arp4_(int16_t* data, int N, int16_t* w);
 #define FFT2R_SC16(d, n, w) dsps_fft2r_sc16_arp4_((d), (n), (w))
 #endif
 
+#if !CONFIG_IDF_TARGET_ESP32S3
+/* The bounce buffer for FFTs of RTC-RAM data. Taken whole, it is a DRAM grid an FFT runs on in place. */
+static int16_t bounce[2 * 1024] __attribute__((aligned(16)));
+static SDR_MUTEX_DEFINE(bounce_lock);
+
+int16_t *fft1024_sc16_bounce_take(void)
+{
+  sdr_mutex_lock(&bounce_lock);
+  return bounce;
+}
+
+void fft1024_sc16_bounce_give(void)
+{
+  sdr_mutex_unlock(&bounce_lock);
+}
+#endif
+
 /* Forward 1024-pt FFT, in place, int16 interleaved, natural order in and out. */
 void fft1024_fwd_sc16(int16_t* d)
 {
+#if CONFIG_IDF_TARGET_ESP32S3
   (void)FFT2R_SC16(d, 1024, (int16_t*)w16_1024_table);
   bitrev1024_sc16(d);
+#else
+  /* PIE loads require aligned DRAM. The radio task's arena is in RTCRAM and needs a bounce buffer. The PHY
+   * worker and uplink renderers use aligned SDR banks in DRAM, so their concurrent FFTs run in place. */
+  if (esp_ptr_in_dram(d) && ((uintptr_t)d & 15U) == 0U) {
+    (void)FFT2R_SC16(d, 1024, (int16_t*)w16_1024_table);
+  } else {
+    int16_t *scratch = fft1024_sc16_bounce_take();
+    memcpy(scratch, d, sizeof(bounce));
+    (void)FFT2R_SC16(scratch, 1024, (int16_t*)w16_1024_table);
+    memcpy(d, scratch, sizeof(bounce));
+    fft1024_sc16_bounce_give();
+  }
+  bitrev1024_sc16(d);
+#endif
 }

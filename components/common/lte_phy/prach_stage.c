@@ -9,7 +9,12 @@
 int lte_stage_waveform(const uint32_t *const chunks[3], const size_t counts[3], float offset_hz,
 		       const size_t skips[2], size_t output_counts[3])
 {
+	/* Phase step per DAC sample at the playback rate: 40 MS/s on the S3, 16 MS/s on the S31. */
+#if CONFIG_IDF_TARGET_ESP32S3
 	const float step = (float)ESP_SDR_TAU * offset_hz * (1.0f / 40000000.0f);
+#else
+	const float step = (float)ESP_SDR_TAU * offset_hz * (1.0f / 16000000.0f);
+#endif
 	const float wr = cosf(step), wi = sinf(step);
 	size_t start = 0;
 	size_t skipped = skips ? skips[0] + skips[1] : 0;

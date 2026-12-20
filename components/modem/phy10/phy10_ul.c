@@ -34,7 +34,12 @@ int rach_fire_pucch(const struct rach_options *options, const size_t counts[3],
 	}
 	uint32_t settle = esp_sdr_retune_settle_us();
 	esp_sdr_fastlock_set_settle(MIN(settle, 125U));
-	int ret = esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_40MSPS, (uint32_t)cell_ul_mhz);
+#if CONFIG_IDF_TARGET_ESP32S3
+	const enum esp_sdr_rate rate = ESP_SDR_RATE_40MSPS;
+#else
+	const enum esp_sdr_rate rate = ESP_SDR_RATE_16MSPS;
+#endif
+	int ret = esp_sdr_tx_loop_begin_on(rate, (uint32_t)cell_ul_mhz);
 	if (ret == 0) {
 		esp_sdr_tx_cpu_own();
 		ret = esp_sdr_tx_fire_frame(counts, target);

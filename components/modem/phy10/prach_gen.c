@@ -13,10 +13,18 @@
 void fft1024_fwd(float *data);
 
 enum {
-	zc_len = 839, grid = PRACH_GEN_GRID, cp_len = 1188, seq_len = cp_len + grid, up = 125, half = 1250,
+	zc_len = 839, grid = PRACH_GEN_GRID, cp_len = 1188, seq_len = cp_len + grid,
+	/* resample_poly(up, down) from 11.52 MS/s: 125/36 -> 40 MS/s (S3) or 25/18 -> 16 MS/s (S31). half is the
+	 * one-sided length of the Kaiser(5) anti-alias filter (10 * up), so taps hold half + 1 = PRACH_GEN_TAPS. */
+#if CONFIG_IDF_TARGET_ESP32S31
+	up = 25, down = 18, half = 250,
+#else /* ESP32-S3 and the PC checks against srsRAN both keep 40 MS/s */
+	up = 125, down = 36, half = 1250,
+#endif
 	/* The first PRACH bin around the 9216-point grid's centre: PHI 7 + 12 * k0 + 6 at RB 7 of 50. */
 	first_bin = 7 + 12 * (12 * 7 - 300 + 384) + 6 - grid / 2,
 };
+_Static_assert(half + 1 == PRACH_GEN_TAPS, "filter length must match PRACH_GEN_TAPS");
 
 /* TS 36.211 table 5.7.2-4, even logical indices; each odd one is 839 minus the even one before it. */
 static const uint16_t zc_roots[419] = {
@@ -113,7 +121,7 @@ static void prach_grid(struct prach_work *w, unsigned root, unsigned zcz, unsign
  * outside. */
 static void resample_one(const struct prach_work *w, unsigned j, float *re, float *im)
 {
-	const int t = 36 * (int)j + half;
+	const int t = down * (int)j + half;
 	int n = t > 2 * half ? (t - 2 * half + up - 1) / up : 0;
 	const int last = t / up < seq_len - 1 ? t / up : seq_len - 1;
 	unsigned i = (unsigned)(n + (int)grid - cp_len) % grid;
@@ -132,7 +140,7 @@ int prach_gen(struct prach_work *w, unsigned root, unsigned zcz, unsigned rapid,
 	      int (*emit)(const uint32_t *words, unsigned count, void *arg), void *arg)
 {
 	prach_grid(w, root, zcz, rapid);
-	/* firwin(2501, 1 / 125, ('kaiser', 5)) * 125 */
+	/* firwin(2 * half + 1, 1 / up, ('kaiser', 5)) * up */
 	float sum = 0;
 	for (int d = 0; d <= half; d++) {
 		const float r = (float)d / half, m = 3.14159265f * (float)d / up;

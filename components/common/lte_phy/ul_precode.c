@@ -4,6 +4,7 @@
  * (radix 4/3/2/5, float re/im, twiddles in ul_precode_tw.h). Reentrant (768-byte stack buffer).
  */
 #include <math.h>
+#include "sdkconfig.h"
 
 #include "lte_phy_internal.h"
 
@@ -14,11 +15,11 @@
 #define ULP_FAST __attribute__((section(".iram1.ul_precode")))
 
 /* Radices in the order the stages use them; 0 when m is not 12 * (2^a 3^b 5^c) <= 96. */
-static int plan(int m, uint8_t radix[8])
+static int plan(int m, uint8_t radix[8], int max_m)
 {
 	int k = 0;
 
-	if (m < 1 || m > UL_PRECODE_MAX) return 0;
+	if (m < 1 || m > max_m) return 0;
 	while (m % 4 == 0) { radix[k++] = 4; m /= 4; }
 	while (m % 2 == 0) { radix[k++] = 2; m /= 2; }
 	while (m % 3 == 0) { radix[k++] = 3; m /= 3; }
@@ -30,7 +31,7 @@ bool ul_precode_supported(int m)
 {
 	uint8_t radix[8];
 
-	return m % 12 == 0 && plan(m, radix) > 0;
+	return m % 12 == 0 && plan(m, radix, UL_PRECODE_MAX) > 0;
 }
 
 /* y = twiddle(index) * (re, im) */
@@ -136,7 +137,7 @@ ULP_FAST int ul_precode(const float *in, float *out, int m)
 {
 	uint8_t radix[8];
 	float tmp[2 * UL_PRECODE_MAX];
-	const int stages = plan(m, radix);
+	const int stages = plan(m, radix, UL_PRECODE_MAX);
 	const float *tw = ul_precode_tw + 2 * ul_precode_tw_off[m / 12];
 	const float *x = in;
 	int n = m, s = 1;
@@ -158,3 +159,51 @@ ULP_FAST int ul_precode(const float *in, float *out, int m)
 	for (int i = 0; i < 2 * m; i++) out[i] *= scale;
 	return 0;
 }
+
+#if CONFIG_IDF_TARGET_ESP32S31
+/* For wider grants, build one table shared by both slots, then ping-pong between two
+ * worker-local rows. Keep the narrow path's stack and DRAM twiddle table unchanged. */
+bool ul_precode_plan_init(struct ul_precode_plan *p, int m, float *tw)
+{
+	if (m % 12 || !(p->stages = plan(m, p->radix, 12 * 48))) return false;
+	p->m = m;
+	p->tw = tw;
+	const float step = -2.0f * (float)M_PI / m;
+	const float wr = cosf(step), wi = sinf(step);
+	float re = 1, im = 0;
+	for (int k = 0; k < m; k++) {
+		if ((k & 31) == 0) {
+			re = cosf(step * k);
+			im = sinf(step * k);
+		}
+		tw[2*k] = re;
+		tw[2*k+1] = im;
+		float next = re * wr - im * wi;
+		im = re * wi + im * wr;
+		re = next;
+	}
+	return true;
+}
+
+const float *ul_precode_qpsk(const struct ul_precode_plan *p, const uint8_t *bits, float *work)
+{
+	int n = p->m, s = 1;
+	float *x = work, *y = work + 2 * n;
+	const float scale = 1.0f / sqrtf(2.0f * n);
+	for (int i = 0; i < 2 * n; i++) x[i] = bits[i] ? -scale : scale;
+	for (int k = 0; k < p->stages; k++) {
+		switch (p->radix[k]) {
+		case 4: stage4(p->tw, x, y, n, s); break;
+		case 2: stage2(p->tw, x, y, n, s); break;
+		case 3: stage3(p->tw, x, y, n, s); break;
+		default: stage5(p->tw, x, y, n, s); break;
+		}
+		n /= p->radix[k];
+		s *= p->radix[k];
+		float *tmp = x;
+		x = y;
+		y = tmp;
+	}
+	return x;
+}
+#endif

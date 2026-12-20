@@ -48,12 +48,16 @@ static const struct pie_pack_table pie_pack_table_flash = {
 };
 #endif
 
+/* Linear-interpolation slope: 16384 / PIE_RESAMP_UP per 1/UP sample (131 at 125, 655 at 25). The S3 vector
+ * table above bakes in 131; the C path serves the S3's unaligned head/tail and the whole S31 pack. */
+#define PIE_LERP_W ((16384 + PIE_RESAMP_UP / 2) / PIE_RESAMP_UP)
+
 static inline uint32_t pie_dac_word(const int16_t *td, unsigned pos)
 {
   const int16_t *s = td + 2 * (pos / PIE_RESAMP_UP);
   int phase = (int)(pos % PIE_RESAMP_UP);
-  int re = s[0] * 16384 + 131 * (s[2] - s[0]) * phase + (1 << 19);
-  int im = s[1] * 16384 + 131 * (s[3] - s[1]) * phase + (1 << 19);
+  int re = s[0] * 16384 + PIE_LERP_W * (s[2] - s[0]) * phase + (1 << 19);
+  int im = s[1] * 16384 + PIE_LERP_W * (s[3] - s[1]) * phase + (1 << 19);
   return ((uint32_t)(int16_t)(re >> 20) & 0x3ffU) | (((uint32_t)(int16_t)(im >> 20) & 0x3ffU) << 10);
 }
 

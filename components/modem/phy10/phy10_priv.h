@@ -51,6 +51,13 @@ enum {
 	rach_msg3_retry = 2,
 	rach_msg4_after_phich = 8,
 	rach_msg3_tx_lead_us = 2000,
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* PUSCH/PUCCH against PRACH timing on the S31's 16 MS/s resamplers (their group delays differ from the S3's
+	 * 40 MS/s ones): srsRAN measured them 2.4-2.8 us early and sent TA commands of -5 (-2.6 us). */
+	rach_uplink_trim_ns = 2500,
+#else
+	rach_uplink_trim_ns = 0,
+#endif
 };
 
 /* One RACH try's settings: the CFOs (auto, from the DL sync), the preamble, and what SIB1/SIB2 gave. */
@@ -64,6 +71,18 @@ struct rach_options {
 	unsigned sfn, prach_subframe;
 	uint8_t ccch[ESP_SDR_MSG3_CCCH_BYTES];
 };
+
+static inline unsigned rach_msg3_retry_index(const struct rach_options *options)
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* Use the last Msg3 opportunity the cell advertises (up to the fifth, RV 0 again), to allow time for the S31
+	 * render and transmit bring-up. */
+	if (options->common.max_msg3_tx > rach_msg3_retry + 1U) return MIN(options->common.max_msg3_tx - 1U, 4U);
+#else
+	(void)options;
+#endif
+	return rach_msg3_retry;
+}
 
 enum { feedback_capture_words = 4900, feedback_lead_us = 80, msg4_capture_lead_us = 20 };
 
@@ -98,7 +117,8 @@ enum setup_uci { setup_uci_none, setup_uci_cqi, setup_uci_ri };
 static inline int32_t rach_uplink_offset_cycles(uint32_t ta)
 {
 	/* PUSCH and PUCCH share the calibrated transmit timing. */
-	return (rach_prach_offset_us + rach_msg3_offset_us) * cycles_per_us - lte_ta_cycles(ta);
+	return (rach_prach_offset_us + rach_msg3_offset_us) * cycles_per_us +
+	       rach_uplink_trim_ns * (int32_t)cycles_per_us / 1000 - lte_ta_cycles(ta);
 }
 
 static inline struct esp_sdr_pucch1a_config rach_pucch(const struct esp_sdr_sib2_rach *common,

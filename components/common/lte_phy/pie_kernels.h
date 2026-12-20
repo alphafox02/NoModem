@@ -11,9 +11,16 @@
 
 #include "lte_phy_internal.h"
 
-/* 40 MS/s DAC words per 15.36 MS/s sample: 125/48, positions in 1/125 of a sample. */
+/* DAC words per 15.36 MS/s sample, positions in 1/PIE_RESAMP_UP of a sample.
+ * S3 plays at 40 MS/s (125/48); the ESP32-S31 dump engine plays a 1 ms subframe from a single 32768-word
+ * window, so its uplink is rendered at 16 MS/s (25/24), a native S31 rate that fits 16000 words. */
+#if CONFIG_IDF_TARGET_ESP32S3
 #define PIE_RESAMP_UP 125U
 #define PIE_RESAMP_DOWN 48U
+#else
+#define PIE_RESAMP_UP 25U
+#define PIE_RESAMP_DOWN 24U
+#endif
 
 /* Pack: 15.36 MS/s int16 I/Q (6 fractional bits) -> 40 MS/s DAC words:
  *   word j = tx_word((s0 * (16384 - 131 p) + s1 * 131 p + 2^19) >> 20), p = (input + 48 j) % 125.

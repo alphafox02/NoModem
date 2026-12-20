@@ -22,17 +22,29 @@ struct prach_key {
 	uint32_t crc;		/* of the words */
 };
 enum {
-	prach_version = 0x31415250U,	/* "PRA1" */
+	/* A distinct version per rate so a chip reflashed across the S3/S31 split regenerates its fixture. */
+#if CONFIG_IDF_TARGET_ESP32S3
+	prach_version = 0x31415250U,	/* "PRA1": 40 MS/s, 36125 words */
+#else
+	prach_version = 0x32415250U,	/* "PRA2": 16 MS/s, 14450 words */
+#endif
 	prach_bytes = PRACH_GEN_WORDS * sizeof(uint32_t),
 	prach_erase = (prach_bytes + sizeof(struct prach_key) + 4095U) & ~4095U,
 };
-_Static_assert(sizeof(struct prach_work) <= 2U * 65536U, "the work area fits TX banks 2 and 1");
+_Static_assert(sizeof(struct prach_work) <= 2U * 65536U, "the work area fits the TX staging window");
 
 static const esp_partition_t *partition;
 static const uint32_t *stored;	/* the partition, mapped */
 static bool crc_bad;		/* the stored words do not match the key's checksum */
 static bool write_failed;	/* no second erase after a failed write (until reset) */
+/* Split of the stored preamble across the three TX banks (sums to PRACH_GEN_WORDS). The S3's banks hold up to
+ * 16380 words; the S31's are the three 10580-word aligned banks of its playback window, so its 14450 words split in
+ * three near-equal chunks that also leave room for fire_frame's two 14-sample seams. */
+#if CONFIG_IDF_TARGET_ESP32S3
 static const size_t chunk_len[3] = {16380, 16380, 3365};
+#else
+static const size_t chunk_len[3] = {4817, 4817, 4816};
+#endif
 static const uint32_t *chunks[3];
 static const struct lte_prach_fixture preamble = {.chunks = chunks, .lengths = chunk_len};
 
@@ -51,7 +63,7 @@ const struct lte_prach_fixture *lte_prach_preamble(struct lte_ue *ue)
 	const struct prach_key *key = (const void *)(stored + PRACH_GEN_WORDS);
 	/* Once per boot, before any radio timing. */
 	crc_bad = esp_rom_crc32_le(0, (const uint8_t *)stored, prach_bytes) != key->crc;
-	for (unsigned i = 0; i < 3; i++) chunks[i] = stored + 16380U * i;
+	for (unsigned i = 0, off = 0; i < 3; off += chunk_len[i], i++) chunks[i] = stored + off;
 	return &preamble;
 }
 
@@ -79,16 +91,30 @@ int phy10_prach_prepare(struct lte_ue *ue, unsigned root, unsigned zcz, unsigned
 	if (!crc_bad && memcmp(key, &want, sizeof(want)) == 0) return 0;
 	if (write_failed) return -EIO;
 	/* Between captures (no capture runs, esp_sdr has no interrupts); the flash calls stop the cache and the
-	 * other core and mask the non-IRAM interrupts. The work area: TX banks 2 and 1, back to back. */
+	 * other core and mask the non-IRAM interrupts. */
+#if CONFIG_IDF_TARGET_ESP32S3
+	/* The work area: TX banks 2 and 1, back to back. */
 	size_t n1, n2;
 	uint32_t *b1 = esp_sdr_tx_loop_buf(1, &n1), *b2 = esp_sdr_tx_loop_buf(2, &n2);
 	if (!b1 || !b2 || b2 + n2 != b1) return -ENOMEM;
+	struct prach_work *work = (struct prach_work *)b2;
+#else
+	/* The S31's three staging banks are one contiguous SRAM window: borrow the whole of it as the work area. */
+	size_t n0, n1, n2;
+	uint32_t *b0 = esp_sdr_tx_loop_buf(0, &n0), *b1 = esp_sdr_tx_loop_buf(1, &n1);
+	uint32_t *b2 = esp_sdr_tx_loop_buf(2, &n2);
+	if (!b0 || !b1 || !b2 || b0 + n0 != b1 || b1 + n1 != b2 ||
+	    (n0 + n1 + n2) * sizeof(uint32_t) < sizeof(struct prach_work)) {
+		return -ENOMEM;
+	}
+	struct prach_work *work = (struct prach_work *)b0;
+#endif
 	lte_print(ue, "rach: making the preamble for root %u, zone %u, RAPID %u", root, zcz, rapid);
 	const uint64_t start = sdr_cycles64();
 	struct prach_writer w = {0};
 	int ret = esp_partition_erase_range(partition, 0, prach_erase) == ESP_OK ? 0 : -EIO;
 	const uint64_t erased = sdr_cycles64();
-	if (ret == 0) ret = prach_gen((struct prach_work *)b2, root, zcz, rapid, prach_write, &w);
+	if (ret == 0) ret = prach_gen(work, root, zcz, rapid, prach_write, &w);
 	want.crc = w.crc;
 	if (ret == 0 && esp_partition_write(partition, prach_bytes, &want, sizeof(want)) != ESP_OK) ret = -EIO;
 	/* Read back through the mapping (the write flushed its cache lines). */

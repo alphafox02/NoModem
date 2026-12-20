@@ -28,6 +28,7 @@
 #include "srsran/phy/modem/modem_table.h"
 #include "srsran/phy/modem/mod.h"
 #include "srsran/phy/utils/bit.h"
+#include "srsran/phy/utils/primes.h"
 
 #include "lte_phy_internal.h"
 
@@ -124,8 +125,7 @@ int lte_phy_mem_init(void)
   return 0;
 }
 
-static int pusch_fill_dmrs(struct pusch_dmrs_cache *c, cplxf (*dst)[96], struct pusch_dmrs_rec *rec,
-                           uint32_t l_crbs, uint32_t slot, uint32_t pci, uint32_t n_dmrs)
+static void pusch_shift_dmrs(cplxf *dst, const cplxf *base, unsigned count, unsigned n_cs)
 {
   static const cplxf twiddle[12] = {
     1, 0.8660254f + 0.5f * I, 0.5f + 0.8660254f * I, I,
@@ -133,6 +133,17 @@ static int pusch_fill_dmrs(struct pusch_dmrs_cache *c, cplxf (*dst)[96], struct 
     -0.8660254f - 0.5f * I, -0.5f - 0.8660254f * I, -I,
     0.5f - 0.8660254f * I, 0.8660254f - 0.5f * I,
   };
+  unsigned phase = 0;
+  for (unsigned tone = 0; tone < count; tone++) {
+    dst[tone] = base[tone] * twiddle[phase];
+    phase += n_cs;
+    if (phase >= ARRAY_SIZE(twiddle)) phase -= ARRAY_SIZE(twiddle);
+  }
+}
+
+static int pusch_fill_dmrs(struct pusch_dmrs_cache *c, cplxf (*dst)[96], struct pusch_dmrs_rec *rec,
+                           uint32_t l_crbs, uint32_t slot, uint32_t pci, uint32_t n_dmrs)
+{
   if (n_dmrs >= ARRAY_SIZE(pusch_n_dmrs2) || l_crbs < 1U || l_crbs > 8U || pci > 503U) return -EINVAL;
   uint32_t first_slot = 2U * ((slot / 2U) % 10U);
   /* l_crbs <= 8 (bits 0-3), first_slot <= 18 (bits 8-12), the field in bits 13-15. */
@@ -157,12 +168,7 @@ static int pusch_fill_dmrs(struct pusch_dmrs_cache *c, cplxf (*dst)[96], struct 
   }
   for (uint32_t i = 0; i < 2U; i++) {
     uint32_t n_cs = (pusch_n_dmrs2[n_dmrs] + c->n_prs[i]) % 12U;
-    unsigned phase = 0;
-    for (unsigned tone = 0; tone < l_crbs * SRSRAN_NRE; tone++) {
-      dst[i][tone] = c->base[tone] * twiddle[phase];
-      phase += n_cs;
-      if (phase >= ARRAY_SIZE(twiddle)) phase -= ARRAY_SIZE(twiddle);
-    }
+    pusch_shift_dmrs(dst[i], c->base, l_crbs * SRSRAN_NRE, n_cs);
   }
   c->last_nkey = ~key;
   return 0;
@@ -377,10 +383,73 @@ int msg3_real_prepare_dmrs(uint32_t l_crbs, uint32_t slot, uint32_t pci)
   return msg3_prepare_dmrs(l_crbs, slot, pci, 0U);
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+/* A 45-PRB grant has 6480 data REs. Store the bit stream and both pilots after
+ * bank 2's DAC samples, and precode each row only as its worker renders it.
+ * The narrow encoder's precoded[] holds the shared roots and pilot base. */
+enum { stream_max_prbs = 48, stream_max_bins = stream_max_prbs * SRSRAN_NRE };
+_Static_assert(2 * stream_max_bins <= ARRAY_SIZE(((msg3_stream_state_t *)0)->precoded),
+               "stream tables must fit the existing Msg3 state");
+static struct {
+  struct ul_precode_plan plan;
+  uint8_t *bits;
+  cplxf *pilot[2];
+} stream;
+
+static bool stream_width(uint32_t prbs)
+{
+  if (prbs == 0 || prbs > stream_max_prbs) return false;
+  while (prbs % 2 == 0) prbs /= 2;
+  while (prbs % 3 == 0) prbs /= 3;
+  while (prbs % 5 == 0) prbs /= 5;
+  return prbs == 1;
+}
+
+static int stream_bind(unsigned m);
+static void discard_prediction(void);
+
+/* For v=0, q is the closest integer to N_ZC * (u+1)/31. Index a single
+ * turn of roots by q*n*(n+1)/2 mod N_ZC instead of calling sinf/cosf for
+ * every tone. The first pilot buffer is free until stream_pilots(). */
+static int stream_base(cplxf *base, unsigned m, unsigned group)
+{
+  int prime = srsran_prime_lower_than(m);
+  if (prime <= 0 || (unsigned)prime >= m) return -EINVAL;
+  unsigned q = (prime * (group + 1U) + 15U) / 31U;
+  cplxf *roots = stream.pilot[0];
+  float step = -2.0f * (float)M_PI / prime;
+  float wr = cosf(step), wi = sinf(step), re = 1, im = 0;
+  for (int k = 0; k < prime; k++) {
+    roots[k] = re + I * im;
+    float next = re * wr - im * wi;
+    im = re * wi + im * wr;
+    re = next;
+  }
+  for (unsigned i = 0; i < m; i++) base[i] = roots[(q * i * (i + 1U) / 2U) % prime];
+  return 0;
+}
+
+static void stream_pilots(unsigned n_dmrs)
+{
+  const unsigned m = stream.plan.m;
+  const cplxf *base = g_msg3_state->precoded + m;
+  for (unsigned i = 0; i < 2; i++) {
+    unsigned prs = pusch_n_prs(pusch_dmrs.pci, 0, pusch_dmrs.slot + i);
+    pusch_shift_dmrs(stream.pilot[i], base, m, (pusch_n_dmrs2[n_dmrs] + prs) % 12U);
+  }
+  pusch_dmrs.n_dmrs = n_dmrs;
+}
+#endif
+
 static int pusch_tbs(const struct esp_sdr_pusch_allocation *grant)
 {
   uint32_t l_crbs = grant->rb_count, rb_start = grant->rb_start, n_rb_ul = grant->bandwidth_prbs;
-  if (l_crbs < 1U || l_crbs > 8U || n_rb_ul > N_IFFT / SRSRAN_NRE ||
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (l_crbs > 8U && (!stream_width(l_crbs) || grant->mcs > 10 || grant->tbs_bytes)) return -EINVAL;
+#else
+  if (l_crbs > 8U) return -EINVAL;
+#endif
+  if (l_crbs < 1U || n_rb_ul > N_IFFT / SRSRAN_NRE ||
       l_crbs > n_rb_ul || rb_start > n_rb_ul - l_crbs || grant->rv > 3U ||
       grant->slot >= 20U || grant->pci > 503U || grant->n_dmrs >= ARRAY_SIZE(pusch_n_dmrs2) ||
       !pusch_cqi_valid(grant) || grant->ack_len > (grant->cqi_len == 0U)) {
@@ -392,6 +461,9 @@ static int pusch_tbs(const struct esp_sdr_pusch_allocation *grant)
     return tbs_idx >= 0 && grant->tbs_bytes <= max_tb_bytes ? 8 * grant->tbs_bytes : -EINVAL;
   }
   int tbs = tbs_idx >= 0 ? srsran_ra_tbs_from_idx((uint32_t)tbs_idx, l_crbs) : -1;
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (l_crbs > 8U && tbs > (int)(8U * ESP_SDR_PUSCH_STREAM_MAX_BYTES)) return -EMSGSIZE;
+#endif
   return tbs > 0 ? tbs : -EINVAL;
 }
 
@@ -411,7 +483,18 @@ static int pusch_encode_to(const struct esp_sdr_pusch_allocation *grant,
   uint32_t M = l_crbs * SRSRAN_NRE;
   uint32_t n_re = M * 12U;
   uint32_t e_bits = n_re * Qm;
-  uint8_t *scrambled = pusch_arena_alloc(e_bits);
+  uint8_t *scrambled;
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (l_crbs > 8U) {
+    if (!mac_pdu) return -ENOTSUP;
+    int ret = stream_bind(M);
+    if (ret != 0) return ret;
+    scrambled = stream.bits;
+  } else
+#endif
+  {
+    scrambled = pusch_arena_alloc(e_bits);
+  }
   if (!scrambled) return -ENOMEM;
 
   const uint8_t *interleaved = scrambled;
@@ -429,6 +512,17 @@ static int pusch_encode_to(const struct esp_sdr_pusch_allocation *grant,
   srsran_sequence_apply_bit(interleaved, scrambled, e_bits, seed);
   pusch_ack_place(scrambled, M, Qm, (uint32_t)q_ack, true);
 
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (l_crbs > 8U) {
+    if (!ul_precode_plan_init(&stream.plan, M, (float *)st->precoded)) return -EINVAL;
+    if (stream_base(st->precoded + M, M, n_id_cell % 30U)) return -EINVAL;
+    pusch_dmrs = (struct pusch_dmrs_rec){.l_crbs = l_crbs, .pci = n_id_cell, .slot = n_s & ~1U};
+    stream_pilots(grant->n_dmrs);
+    st->M = M;
+    st->re_offset = (N_IFFT - n_rb_ul * SRSRAN_NRE) / 2U + rb_start * SRSRAN_NRE;
+    return 0;
+  }
+#endif
   cplxf *symbols = pusch_arena_alloc(sizeof(cplxf) * n_re);
   if (!symbols) return -ENOMEM;
   if (Qm == 2U) {
@@ -479,6 +573,9 @@ static int pusch_encode(const struct esp_sdr_pusch_allocation *grant,
 {
   g_msg3_ready = false;
   if (lte_phy_mem_init() != 0) return -ENOMEM;
+#if CONFIG_IDF_TARGET_ESP32S31
+  discard_prediction();
+#endif
   int ret = pusch_encode_to(grant, mac_pdu, mac_size, request);
   if (ret == 0) g_msg3_ready = true;
   return ret;
@@ -504,10 +601,20 @@ int msg3_real_encode_request(const struct esp_sdr_pusch_allocation *grant, const
   return pusch_encode(grant, NULL, 0, request);
 }
 
-/* 40 MS/s DAC words per 15.36 MS/s sample: 125/48. */
+/* DAC words per 15.36 MS/s sample. S3: 40 MS/s, 125/48, a 40000-word frame across three playable banks.
+ * ESP32-S31: 16 MS/s, 25/24, a 16000-word frame that fits the reserved 31744-word playback window (see
+ * pie_kernels.h). The bank boundaries below are expressions of these, so they re-derive per target. */
+#if CONFIG_IDF_TARGET_ESP32S3
 #define RESAMP_UP   125
 #define MSG3_FRAME_SAMPLES 40000U
 #define MSG3_STAGED_RESAMP_DOWN 48U /* 40 MHz / 15.36 MHz = 125/48. */
+#define MSG3_DAC_MSPS 40U           /* playback rate: DAC words per microsecond. */
+#else
+#define RESAMP_UP   25
+#define MSG3_FRAME_SAMPLES 16000U
+#define MSG3_STAGED_RESAMP_DOWN 24U /* 16 MHz / 15.36 MHz ~= 25/24. */
+#define MSG3_DAC_MSPS 16U
+#endif
 
 enum {
   native_symbol_words = 1108, /* 1024 + 80 + endpoint, rounded to 16 bytes. */
@@ -532,6 +639,35 @@ struct staged_uplink {
   float cfo_step;
 };
 
+#if CONFIG_IDF_TARGET_ESP32S31
+static int stream_bind(unsigned m)
+{
+  size_t words;
+  uint32_t *bank = esp_sdr_tx_loop_buf(2, &words);
+  /* 24 bit bytes and two complex pilots per tone. All offsets are 16-byte aligned. */
+  if (!bank || words < capture_backup_offset + 10U * m) return -ENOSPC;
+  stream.bits = (uint8_t *)(bank + capture_backup_offset);
+  stream.pilot[0] = (cplxf *)(stream.bits + 24U * m);
+  stream.pilot[1] = stream.pilot[0] + m;
+  return 0;
+}
+
+static struct lte_ul_symbol stream_symbol(unsigned symbol, int16_t *scratch)
+{
+  unsigned slot = symbol / 7, in_slot = symbol % 7, m = stream.plan.m;
+  const cplxf *bins;
+  if (in_slot == 3) {
+    bins = stream.pilot[slot];
+  } else {
+    unsigned row = 6 * slot + in_slot - (in_slot > 3);
+    float *work = (float *)(scratch + 2 * native_symbol_words);
+    bins = (const cplxf *)ul_precode_qpsk(&stream.plan, stream.bits + 2 * m * row, work);
+  }
+  return (struct lte_ul_symbol){.bins = bins, .count = m,
+    .first_subcarrier = (int)g_msg3_state->re_offset - N_IFFT / 2};
+}
+#endif
+
 /* The pack is PIE (59 us vs 269 per symbol in C), the transform too (33.5k vs 60k cycles per 20 MHz symbol, at most
  * 3 LSB of int16 off the C one). NULL: the C one. */
 #include "pie_kernels.h"
@@ -546,7 +682,15 @@ void render_uplink_symbol(const struct staged_uplink *job, int symbol, unsigned 
   unsigned slot = (unsigned)symbol / 7U;
   unsigned native_start = slot * samples_per_slot + in_slot * 1096U + (in_slot ? 8U : 0U);
   int16_t *scratch = job->scratch[worker];
-  unsigned length = transform(&job->symbols[symbol], symbol, job->cfo_step, native_start, scratch);
+  const struct lte_ul_symbol *allocation = &job->symbols[symbol];
+#if CONFIG_IDF_TARGET_ESP32S31
+  struct lte_ul_symbol row;
+  if (allocation->count > 96U) {
+    row = stream_symbol(symbol, scratch);
+    allocation = &row;
+  }
+#endif
+  unsigned length = transform(allocation, symbol, job->cfo_step, native_start, scratch);
   const int16_t *td = scratch + 2 * (1024 + 80 - length);
   unsigned first = native_start * RESAMP_UP;
   unsigned begin = (first + MSG3_STAGED_RESAMP_DOWN - 1) / MSG3_STAGED_RESAMP_DOWN;
@@ -589,9 +733,17 @@ enum {
   /* First DAC word of symbol 3. */
   stage_symbol3_word = DIV_ROUND_UP((3U * 1096U + 8U) * RESAMP_UP, MSG3_STAGED_RESAMP_DOWN),
 };
+#if CONFIG_IDF_TARGET_ESP32S3
 _Static_assert(first_bank_end == 14292 && second_bank_end - second_bank_start == 14278 &&
                last_bank_samples == 11402 && stage_symbol3_word == 8584,
-               "staged PUSCH bank layout changed");
+               "staged PUSCH bank layout changed (40 MS/s)");
+#else
+_Static_assert(first_bank_end == 5717 && second_bank_end - second_bank_start == 5703 &&
+               last_bank_samples == 4552 && stage_symbol3_word == 3434,
+               "staged PUSCH bank layout changed (16 MS/s)");
+_Static_assert(first_bank_end + 14U + (second_bank_end - second_bank_start) + 14U + last_bank_samples ==
+               16000U, "16 MS/s frame must be 16000 words");
+#endif
 /* Symbol 4 ends where bank 0 ends; symbol 2 ends where symbol 3 starts. */
 _Static_assert(DIV_ROUND_UP((5U * 1096U + 8U) * RESAMP_UP, MSG3_STAGED_RESAMP_DOWN) ==
                first_bank_end, "symbol 4 must end bank 0");
@@ -705,8 +857,25 @@ int msg3_real_stage_begin(float cfo_hz)
   g_msg3_ready = false;
   int ret = bind_uplink_banks(&stage_job, cfo_hz, stage_bank_capacity);
   if (ret != 0) return ret;
-  for (int i = 0; i < 14; i++) stage_job.symbols[i] = msg3_symbol_allocation(g_msg3_state, i);
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (g_msg3_state->M > 96U) {
+    for (unsigned i = 0; i < 2; i++) {
+      size_t offset = ROUND_UP(lte_ul_dac_counts[i], 4U) + native_symbol_words;
+      if (stage_bank_capacity[i] < offset + 4U * g_msg3_state->M) return -ENOSPC;
+    }
+    for (int i = 0; i < 14; i++) stage_job.symbols[i] = (struct lte_ul_symbol){.count = g_msg3_state->M};
+  } else
+#endif
+  {
+    for (int i = 0; i < 14; i++) stage_job.symbols[i] = msg3_symbol_allocation(g_msg3_state, i);
+  }
+#if CONFIG_IDF_TARGET_ESP32S3
+  /* Close bank 0 until the control capture (which reuses it) is done; CPU1 renders the rest afterwards. */
   sdr_atomic_set(&stage_claimed, stage_bank0_closed);
+#else
+  /* The S31 captures the grant into a separate bank, so bank 0 is never closed: CPU1 renders it throughout. */
+  sdr_atomic_set(&stage_claimed, 0);
+#endif
   sdr_atomic_set(&stage_rendered, 0);
   ret = sdr_phy_worker_start();
   if (ret != 0) return ret;
@@ -737,6 +906,7 @@ void msg3_real_stage_until(uint32_t limit_cycle)
   stage_collect_worker();
 }
 
+#if CONFIG_IDF_TARGET_ESP32S3
 void msg3_real_stage_capture_done(size_t words)
 {
   if (!msg3_stage_running || words > stage_symbol3_word) return;
@@ -778,6 +948,25 @@ void msg3_real_stage_restore_rx(size_t words)
 {
   (void)stage_copy_rx_prefix(words, true);
 }
+#else
+/* The ESP32-S31 captures the grant into its own bank (esp_sdr_rx_capture_scratch), so the staged uplink in the
+ * TX window is never overwritten: nothing to close, save, reopen or restore. */
+void msg3_real_stage_capture_done(size_t words)
+{
+  (void)words;
+}
+
+int msg3_real_stage_save_rx(size_t words)
+{
+  (void)words;
+  return 0;
+}
+
+void msg3_real_stage_restore_rx(size_t words)
+{
+  (void)words;
+}
+#endif
 
 /* CPU1's account of a deadline shift: rotated words, published per 640-word chunk. */
 struct shift_meter {
@@ -810,8 +999,119 @@ static bool stage_shift_busy(void)
   return msg3_frame_shifted;
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+/* PUCCH overwrites all three DAC banks. Park each pair of 20-bit words
+ * losslessly: the low halves share a word in RX scratch above the grant
+ * captures, the two high nibbles share a byte in the now idle DFT state.
+ * Odd bank lengths are padded separately so no pair spans a bank. */
+enum {
+  prediction_pairs = DIV_ROUND_UP(first_bank_end, 2U) +
+                     DIV_ROUND_UP(second_bank_end - second_bank_start, 2U) +
+                     DIV_ROUND_UP(last_bank_samples, 2U),
+};
+_Static_assert(prediction_pairs + ESP_SDR_PUSCH_STREAM_MAX_BYTES <= sizeof(g_msg3_state->precoded),
+               "PUSCH prediction exceeds the idle DFT workspace");
+
+size_t msg3_real_prediction_words(void)
+{
+  return prediction_pairs;
+}
+static struct {
+  uint32_t *low;
+  struct esp_sdr_pusch_allocation grant;
+  size_t size;
+  float cfo_hz;
+  uint32_t epoch; /* esp_sdr_rx_capture_scratch_epoch() when parked */
+} prediction;
+
+static void discard_prediction(void)
+{
+  if (!prediction.low) return;
+  memset(prediction.low, 0, prediction_pairs * sizeof(uint32_t));
+  memset(g_msg3_state->precoded, 0, prediction_pairs + prediction.size);
+  prediction.low = NULL;
+}
+
+int msg3_real_prerender(const struct esp_sdr_pusch_allocation *grant, const uint8_t *mac,
+                        size_t size, float cfo_hz, size_t rx_prefix_words)
+{
+  if (msg3_stage_running || stage_shift_running || msg3_frame_staged) return -EBUSY;
+  discard_prediction();
+  if (!grant || grant->rb_count <= 8 || grant->ack_len || grant->cqi_len ||
+      !mac || size > ESP_SDR_PUSCH_STREAM_MAX_BYTES || !isfinite(cfo_hz)) return -EINVAL;
+  size_t words;
+  uint32_t *scratch = esp_sdr_rx_capture_scratch(&words);
+  if (!scratch || words < prediction_pairs || words - prediction_pairs < rx_prefix_words) return -ENOSPC;
+  int ret = esp_sdr_pusch_encode_staged(grant, mac, size);
+  if (ret == 0) ret = msg3_real_stage_begin(cfo_hz);
+  if (ret == 0) ret = msg3_real_stage_finish();
+  if (ret != 0) {
+    msg3_real_stage_cancel();
+    return ret;
+  }
+  uint32_t *low = scratch + (words - prediction_pairs);
+  uint8_t *high = (uint8_t *)g_msg3_state->precoded;
+  size_t k = 0;
+  for (unsigned i = 0; i < 3; i++) {
+    const uint32_t *src = stage_job.bank[i];
+    const size_t n = lte_ul_dac_counts[i];
+    for (size_t j = 0; j < n; j += 2, k++) {
+      uint32_t a = src[j], b = j + 1 < n ? src[j + 1] : 0;
+      low[k] = (a & 0xffffU) | (b << 16);
+      high[k] = (uint8_t)((a >> 16) | (b >> 16 << 4));
+    }
+  }
+  memcpy(high + prediction_pairs, mac, size);
+  prediction.grant = *grant;
+  prediction.size = size;
+  prediction.cfo_hz = cfo_hz;
+  prediction.epoch = esp_sdr_rx_capture_scratch_epoch();
+  prediction.low = low;
+  msg3_frame_staged = false;
+  return 0;
+}
+
+bool msg3_real_recall(const struct esp_sdr_pusch_allocation *g, const uint8_t *mac,
+                      size_t size, float cfo_hz)
+{
+  if (!prediction.low || msg3_stage_running || stage_shift_running || msg3_frame_staged) return false;
+  const struct esp_sdr_pusch_allocation *p = &prediction.grant;
+  const uint8_t *high = (const uint8_t *)g_msg3_state->precoded;
+  if (!g || !mac || g->rnti != p->rnti || g->slot != p->slot || g->pci != p->pci ||
+      g->bandwidth_prbs != p->bandwidth_prbs || g->rb_start != p->rb_start ||
+      g->rb_count != p->rb_count || g->mcs != p->mcs || g->rv != p->rv ||
+      g->n_dmrs != p->n_dmrs || g->ack_len || g->cqi_len || g->tbs_bytes ||
+      cfo_hz != prediction.cfo_hz || size != prediction.size ||
+      prediction.epoch != esp_sdr_rx_capture_scratch_epoch() ||
+      memcmp(high + prediction_pairs, mac, size) != 0) {
+    discard_prediction();
+    return false;
+  }
+  size_t k = 0;
+  for (unsigned i = 0; i < 3; i++) {
+    uint32_t *dst = stage_job.bank[i];
+    size_t n = lte_ul_dac_counts[i];
+    for (size_t j = 0; j < n; j += 2, k++) {
+      uint32_t lo = prediction.low[k], hi = high[k];
+      dst[j] = (lo & 0xffffU) | ((hi & 15U) << 16);
+      if (j + 1 < n) dst[j + 1] = (lo >> 16) | ((hi >> 4) << 16);
+    }
+  }
+  discard_prediction();
+  /* The saved high bits overlaid the pilot base. Rebuild it for a possible
+   * live DMRS change. Data symbols are complete and need no DFT table. */
+  unsigned m = g->rb_count * SRSRAN_NRE;
+  if (stream_base(g_msg3_state->precoded + m, m, g->pci % 30U)) return false;
+  msg3_frame_staged = true;
+  return true;
+}
+#endif
+
 void msg3_real_stage_cancel(void)
 {
+#if CONFIG_IDF_TARGET_ESP32S31
+  discard_prediction();
+#endif
   if (stage_shift_overlap) sdr_atomic_set(&shift_abort, 1);
   stage_shift_join();
   msg3_frame_staged = false;
@@ -864,8 +1164,16 @@ int msg3_real_stage_set_dmrs(unsigned n_dmrs)
   }
   if (n_dmrs == pusch_dmrs.n_dmrs) return 0;
   msg3_frame_staged = false;
-  int ret = msg3_prepare_dmrs(pusch_dmrs.l_crbs, pusch_dmrs.slot, pusch_dmrs.pci, n_dmrs);
-  if (ret != 0) return ret;
+  int ret;
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (pusch_dmrs.l_crbs > 8U) {
+    stream_pilots(n_dmrs);
+  } else
+#endif
+  {
+    ret = msg3_prepare_dmrs(pusch_dmrs.l_crbs, pusch_dmrs.slot, pusch_dmrs.pci, n_dmrs);
+    if (ret != 0) return ret;
+  }
   bool second = false;
   ret = sdr_phy_worker_start();
   if (ret != 0) return ret;
@@ -878,8 +1186,13 @@ int msg3_real_stage_set_dmrs(unsigned n_dmrs)
   return 0;
 }
 
-/* 180 kHz per RB: 18/4000 cycles per 40 MHz sample, 375/4000 per eight 15.36 MHz samples (keeps the CP phase). */
+/* 180 kHz per RB, as a phase step per DAC sample: 18/4000 cycles at 40 MS/s, 45/4000 at 16 MS/s. The native
+ * term (375/4000 per eight 15.36 MHz samples, keeping the CP phase) is at the input rate, so it does not change. */
+#if CONFIG_IDF_TARGET_ESP32S3
 enum { rb_phase_period = 4000, rb_phase_dac_step = 18, rb_phase_native_eight = 375 };
+#else
+enum { rb_phase_period = 4000, rb_phase_dac_step = 45, rb_phase_native_eight = 375 };
+#endif
 
 struct rb_rotation {
   int step;
@@ -1189,7 +1502,7 @@ static int32_t shift_lead_needed(void)
       }
       rest += left * rate / 16U;
       int32_t finish = (int32_t)(rest + rest / 16U + sdr_us_to_cycles(shift_margin_us));
-      lead = MAX(lead, finish - (int32_t)sdr_us_to_cycles(played / 40U));
+      lead = MAX(lead, finish - (int32_t)sdr_us_to_cycles(played / MSG3_DAC_MSPS));
     }
     played += lte_ul_dac_counts[bank];
   }
@@ -1266,8 +1579,16 @@ int msg3_real_fire_staged_at(uint32_t target_cycle, uint32_t frequency_mhz)
     stage_shift_join();
     return -ETIME;
   }
+#if CONFIG_IDF_TARGET_ESP32S3
   int ret = esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_40MSPS, frequency_mhz);
+  /* CPU1 keeps rotating banks 1 and 2 while bank 0 plays from the S3's first playable bank. */
   bool overlap = stage_shift_overlap;
+#else
+  /* The S31 compacts all three banks into one window and plays them in a single shot, so the rotation
+   * must be finished before the fire; there is no play-while-rotating overlap. */
+  int ret = esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_16MSPS, frequency_mhz);
+  bool overlap = false;
+#endif
   if (!overlap) stage_shift_join();
   if (ret == 0) {
     /* CPU1 keeps rotating banks 1 and 2 while bank 0 plays. */

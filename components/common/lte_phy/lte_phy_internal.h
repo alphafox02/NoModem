@@ -22,6 +22,10 @@ int dft_ctx_init(dft_ctx_t *ctx, int n);
 void dft_run(dft_ctx_t *ctx, const cplxf *in, cplxf *out, int inverse);
 void fft1024_fwd(float *data);
 void fft1024_fwd_sc16(int16_t *data);
+#if !CONFIG_IDF_TARGET_ESP32S3
+/* Words at the top of the RX capture scratch that a staged PUSCH prediction may occupy. */
+size_t msg3_real_prediction_words(void);
+#endif
 
 /* The arena is reused between stages; a mark releases temporary work. */
 int pusch_arena_init(void);	/* once, from lte_phy_mem_init(); -ENOMEM */
@@ -91,6 +95,15 @@ bool ul_precode_supported(int m);
 
 /* out = DFT_M(in) / sqrt(M); M interleaved float I/Q pairs, no aliasing. Returns 0, or -1 when M is unsupported. */
 int ul_precode(const float *in, float *out, int m);
+
+/* Streaming QPSK precoder. The caller owns the twiddle table and two rows of scratch per worker. */
+struct ul_precode_plan {
+  uint8_t radix[8];
+  int stages, m;
+  const float *tw;
+};
+bool ul_precode_plan_init(struct ul_precode_plan *p, int m, float *tw);
+const float *ul_precode_qpsk(const struct ul_precode_plan *p, const uint8_t *bits, float *work);
 
 /* MSB-first bit reader of the RRC and MAC parsers (system_info.c, mac_pdu.c). */
 struct rrc_bits {

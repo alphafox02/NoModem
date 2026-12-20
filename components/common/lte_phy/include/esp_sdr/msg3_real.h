@@ -37,11 +37,24 @@ struct esp_sdr_pusch_allocation {
 	uint8_t ack_len;
 };
 
+/* Bound for the S31 streaming setup encoder and its single-code-block scratch. */
+#define ESP_SDR_PUSCH_STREAM_MAX_BYTES 192U
+
 int esp_sdr_pusch_block_size(const struct esp_sdr_pusch_allocation *grant);
 /* Prepare one localized, non-hopping PUSCH block with CQI or one HARQ-ACK (no RI); the MAC PDU must match the
  * grant's TBS. */
 int esp_sdr_pusch_encode_staged(const struct esp_sdr_pusch_allocation *grant,
 			       const uint8_t *mac_pdu, size_t mac_size);
+
+#if CONFIG_IDF_TARGET_ESP32S31
+/* Pre-render a wide PUSCH before an SR. Only PUCCH and control captures no longer than
+ * rx_prefix_words may intervene. Recall consumes the prediction and stages a matching frame.
+ * Cancel discards it. The caller still owns grant validation and transmit timing. */
+int msg3_real_prerender(const struct esp_sdr_pusch_allocation *grant, const uint8_t *mac,
+                        size_t size, float cfo_hz, size_t rx_prefix_words);
+bool msg3_real_recall(const struct esp_sdr_pusch_allocation *grant, const uint8_t *mac,
+                      size_t size, float cfo_hz);
+#endif
 
 int msg3_real_prepare_rach_request(const uint8_t *ccch);
 int msg3_real_encode_request(const struct esp_sdr_pusch_allocation *grant, const uint8_t *ccch);

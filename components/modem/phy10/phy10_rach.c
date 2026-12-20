@@ -134,7 +134,12 @@ int rach_send_preamble(struct lte_ue *ue, const struct rach_options *options,
 	/* The hole at each bank seam in samples (14 on air with ESP_SDR_SEAM_CYCLES). */
 	static const size_t bank_gap_samples[2] = {14, 14};
 	size_t counts[3];
+#if CONFIG_IDF_TARGET_ESP32S3
 	ret = esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_40MSPS, lo_mhz);
+#else
+	/* The S31 plays the 14450-word, 16 MS/s preamble from its single window. */
+	ret = esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_16MSPS, lo_mhz);
+#endif
 	if (ret != 0) {
 		return ret;
 	}

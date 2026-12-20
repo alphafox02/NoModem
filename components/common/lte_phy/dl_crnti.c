@@ -824,6 +824,11 @@ static size_t crnti_turbo_bytes(int K)
 }
 
 static bool (*crnti_skip)(const struct esp_sdr_dl_assignment *info);
+#if CONFIG_IDF_TARGET_ESP32S31
+/* Memory the turbo stage may use when the workspace is too small for it: set only by esp_sdr_dl_crnti_from_capture()
+ * for its own capture, which is dead once the soft bits are gathered. */
+static struct pusch_workspace crnti_turbo_spill;
+#endif
 static bool crnti_fast;   /* esp_sdr_dl_crnti_set_fast(); zeroed .bss: off at boot */
 
 void esp_sdr_dl_crnti_set_fast(unsigned flags)
@@ -958,8 +963,12 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	const int nrows = (outlen / 3 - 1) / NCOLS_RM + 1, K_p = nrows * NCOLS_RM, Ncb = 3 * K_p;
 	const size_t wb_bytes = ROUND_UP(sizeof(int16_t) * (size_t)(Ncb + 32), 16U);
 	const size_t store_bytes = sizeof(int16_t) * 2 * ((size_t)p.nsc * (NSYM - cfi) + crnti_crs_store);
-	if (wb_bytes + crnti_store_offset + store_bytes > workspace_size ||
-	    wb_bytes + crnti_turbo_bytes(K) > workspace_size) {
+	bool turbo_in_ws = wb_bytes + crnti_turbo_bytes(K) <= workspace_size;
+	bool turbo_spills = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+	turbo_spills = !turbo_in_ws && crnti_turbo_bytes(K) <= crnti_turbo_spill.capacity;
+#endif
+	if (wb_bytes + crnti_store_offset + store_bytes > workspace_size || (!turbo_in_ws && !turbo_spills)) {
 		return -EFBIG;
 	}
 	int16_t *wb = (int16_t *)(ws + workspace_size - wb_bytes);
@@ -1082,8 +1091,11 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	pusch_arena_rewind(after_control);
 
 	/* D: turbo decode in the workspace ahead of the soft buffer */
-	struct pusch_workspace saved = pusch_arena_exchange((struct pusch_workspace){
-		.data = ws, .capacity = workspace_size - wb_bytes});
+	struct pusch_workspace turbo_ws = {.data = ws, .capacity = workspace_size - wb_bytes};
+#if CONFIG_IDF_TARGET_ESP32S31
+	if (turbo_spills) turbo_ws = crnti_turbo_spill;
+#endif
+	struct pusch_workspace saved = pusch_arena_exchange(turbo_ws);
 	uint8_t *block = pusch_arena_alloc((uint32_t)K / 8U);
 	ret = block ? crnti_turbo(wb, K, block, grid16) : -ENOMEM;
 	if (ret == 1) memcpy(out, block, info->tbs / 8U);
@@ -1130,8 +1142,16 @@ int esp_sdr_dl_crnti_from_capture(const uint32_t *words, int count, int start, u
 			struct pusch_workspace saved = pusch_arena_exchange((struct pusch_workspace){
 				.data = (uint8_t *)bank, .capacity = n * sizeof(*bank),
 			});
+			/* The capture and bank 2 are one span of the TX window. Both are dead once the soft bits are
+			 * gathered, so a block too large for the scratch (over ~1.1 kbit, such as a TCP segment) is
+			 * turbo-decoded there. The caller's capture is overwritten. */
+			crnti_turbo_spill = (struct pusch_workspace){
+				.data = (uint8_t *)ROUND_UP((uintptr_t)words, 16U),
+				.capacity = ((uintptr_t)(bank + n) - ROUND_UP((uintptr_t)words, 16U)) & ~(size_t)15U,
+			};
 			int ret = esp_sdr_dl_crnti_decode(words, count, start, subframe, rnti, out, cap,
 							  info, scratch, capacity * sizeof(*scratch));
+			crnti_turbo_spill = (struct pusch_workspace){0};
 			pusch_arena_exchange(saved);
 			return ret;
 		}

@@ -575,6 +575,22 @@ static int pusch_encode(const struct esp_sdr_pusch_allocation *grant,
   if (lte_phy_mem_init() != 0) return -ENOMEM;
 #if CONFIG_IDF_TARGET_ESP32S31
   discard_prediction();
+  /* The turbo/rate-match workspace in DRAM so the bitwise loops do not access slow RTC RAM (each access stalls for
+   * about half a microsecond). Before rendering, bank 0 is idle for a wide grant. A narrow one (Msg3 included) may
+   * still have a receive burst there, so it uses the RX capture scratch: its grant capture is decoded by now and the
+   * prediction just discarded. */
+  if (mac_pdu) {
+    size_t words;
+    uint32_t *bank = grant->rb_count > 8U ? esp_sdr_tx_loop_buf(0, &words) : esp_sdr_rx_capture_scratch(&words);
+    if (!bank) return -ENOSPC;
+    struct pusch_workspace saved = pusch_arena_exchange((struct pusch_workspace){
+      .data = (uint8_t *)bank, .capacity = words * sizeof(*bank),
+    });
+    int ret = pusch_encode_to(grant, mac_pdu, mac_size, request);
+    pusch_arena_exchange(saved);
+    if (ret == 0) g_msg3_ready = true;
+    return ret;
+  }
 #endif
   int ret = pusch_encode_to(grant, mac_pdu, mac_size, request);
   if (ret == 0) g_msg3_ready = true;

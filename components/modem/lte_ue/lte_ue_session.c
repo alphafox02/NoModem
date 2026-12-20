@@ -739,7 +739,13 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		else if (rach_pinned(delta)) delta = (unsigned)pin.base + pin_ms[--pin.left], quiet = true;
 		else if (hole) delta = s3_lte_listen_next(delta, &ue->g1.covered);	/* Every HARQ phase */
 		else if (ue->attach_gate.state == ac_wait) {	/* enum ac_gate: the STATUS train's two phases by turns */
+#if CONFIG_IDF_TARGET_ESP32S31
+			/* The S31 sends only NAR copies, whose STATUS srsRAN schedules 4 or 5 subframes after the
+			 * PUSCH at last_tx + 4 (its DL HARQ copies keep that phase). */
+			delta = s3_lte_up_next_aim(delta, setup->last_tx + 8U, ue->attach_gate.aim++, 0U);
+#else
 			delta = s3_lte_up_next_aim(delta, setup->last_tx + 7U, ue->attach_gate.aim++, 0U);
+#endif
 		} else if (rach_window(delta)) {
 			delta = rach_catch_step(delta);
 			quiet = true;

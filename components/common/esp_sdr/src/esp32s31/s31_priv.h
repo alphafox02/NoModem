@@ -99,6 +99,7 @@ int s31_ring_start(enum esp_sdr_rate rate);
 /* After TX, re-arm a previously calibrated rate and timestamp the new DMA stream; lock held. */
 int s31_ring_restart(enum esp_sdr_rate rate);
 void s31_ring_stop(void);
+void s31_ring_pause(void);
 /* After a retune: forget the per-core timing (the ring itself keeps running). */
 
 /* Reprogram the LO to the current frequency (esp_sdr_s31.c); the caller must hold s31_lock. */

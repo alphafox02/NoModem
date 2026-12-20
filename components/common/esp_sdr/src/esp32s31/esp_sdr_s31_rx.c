@@ -76,6 +76,8 @@ static int diag_signal(unsigned int line)
 static uint16_t *ring;
 static parlio_rx_unit_handle_t unit;
 static parlio_rx_delimiter_handle_t delimiter;
+static uint32_t unit_hz; /* the sample rate the unit was made for */
+static bool unit_enabled;
 static uint32_t scratch_epoch; /* ring_matches writes into the capture scratch */
 static enum esp_sdr_rate ring_rate = (enum esp_sdr_rate)-1;
 static enum esp_sdr_rate calibrated_rate = (enum esp_sdr_rate)-1;
@@ -439,18 +441,28 @@ static unsigned int ring_matches(enum esp_sdr_rate rate)
 	return best;
 }
 
+/* Stop the ring but keep the unit, so a later warm restart allocates nothing: once the network stack is up, the
+ * internal heap may not hold even the driver's small stash buffers. */
+void s31_ring_pause(void)
+{
+	if (unit != NULL && unit_enabled) {
+		(void)parlio_rx_soft_delimiter_start_stop(unit, delimiter, false);
+		(void)parlio_rx_unit_disable(unit);
+		unit_enabled = false;
+	}
+	eof_reg = NULL;
+	ring_rate = (enum esp_sdr_rate)-1;
+	memset(timing, 0, sizeof(timing));
+}
+
 void s31_ring_stop(void)
 {
 	if (unit == NULL) return;
-	(void)parlio_rx_soft_delimiter_start_stop(unit, delimiter, false);
-	(void)parlio_rx_unit_disable(unit);
+	s31_ring_pause();
 	(void)parlio_del_rx_delimiter(delimiter);
 	(void)parlio_del_rx_unit(unit);
 	unit = NULL;
 	delimiter = NULL;
-	eof_reg = NULL;
-	ring_rate = (enum esp_sdr_rate)-1;
-	memset(timing, 0, sizeof(timing));
 }
 
 static int ring_start(enum esp_sdr_rate rate, bool warm)
@@ -464,7 +476,9 @@ static int ring_start(enum esp_sdr_rate rate, bool warm)
 		SDR_LOGE("CONFIG_ESP_SDR_S31_PADS: 16 output GPIOs expected");
 		return -EINVAL;
 	}
-	s31_ring_stop();
+	const bool reuse = warm && unit != NULL && unit_hz == hz;
+	if (reuse) s31_ring_pause();
+	else s31_ring_stop();
 	if (ring == NULL) {
 		ring = heap_caps_aligned_alloc(64, RING_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 		if (ring == NULL) return -ENOMEM;
@@ -492,11 +506,14 @@ static int ring_start(enum esp_sdr_rate rate, bool warm)
 		.eof_data_len = NODE_BYTES,
 		.timeout_ticks = 0,
 	};
-	if (parlio_new_rx_unit(&ucfg, &unit) != ESP_OK) return -EIO;
-	if (parlio_new_rx_soft_delimiter(&dcfg, &delimiter) != ESP_OK) {
-		(void)parlio_del_rx_unit(unit);
-		unit = NULL;
-		return -EIO;
+	if (!reuse) {
+		if (parlio_new_rx_unit(&ucfg, &unit) != ESP_OK) return -EIO;
+		if (parlio_new_rx_soft_delimiter(&dcfg, &delimiter) != ESP_OK) {
+			(void)parlio_del_rx_unit(unit);
+			unit = NULL;
+			return -EIO;
+		}
+		unit_hz = hz;
 	}
 	REG_WRITE(S31_DIAG_EN, S31_DIAG_EN_IQ8);
 	cyc_per_sample = SDR_CYCLES_PER_US * 1000000U / hz;
@@ -506,11 +523,9 @@ static int ring_start(enum esp_sdr_rate rate, bool warm)
 
 	while (exact != cmp && starts < CAL_STARTS) {
 		starts++;
-		if (starts > 1) {
-			(void)parlio_rx_soft_delimiter_start_stop(unit, delimiter, false);
-			(void)parlio_rx_unit_disable(unit);
-		}
+		s31_ring_pause();
 		if (parlio_rx_unit_enable(unit, true) != ESP_OK) break;
+		unit_enabled = true;
 		for (int k = 0; k < 16; k++) {
 			esp_rom_gpio_connect_out_signal(lane_pad[k], diag_signal(lane_diag[k]), false, false);
 			(void)gpio_set_drive_capability(lane_pad[k], GPIO_DRIVE_CAP_3);

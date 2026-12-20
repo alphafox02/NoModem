@@ -283,7 +283,7 @@ int esp_sdr_tx_loop_begin_on(enum esp_sdr_rate rate, uint32_t mhz)
 		sdr_mutex_unlock(&s31_lock);
 		return -EAGAIN;
 	}
-	s31_ring_stop();
+	s31_ring_pause();
 	tx_rate = rate;
 	s31_tx_front_end();
 	/* s31_tx_front_end()'s Wi-Fi tone warm-up reprogrammed the PLL onto a Wi-Fi channel; put the real transmit

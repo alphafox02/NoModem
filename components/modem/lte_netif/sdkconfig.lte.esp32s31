@@ -4,3 +4,8 @@ CONFIG_IDF_TARGET="esp32s31"
 # clock: the timing code counts cycles at CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ (240 or 320); 320 gives the RISC-V
 # cores the headroom the S3's vector assembly gave
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
+# Wi-Fi: the driver only brings the radio up and never carries traffic, so it keeps the fewest receive buffers and
+# no aggregation. Its code stays in IRAM: moved to flash, it slows the radio's timing enough to lose links.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=2
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n

@@ -1,3 +1,2 @@
 # Leave room for the LTE arena and use the component allocator on S31.
 CONFIG_HEAP_TLSF_USE_ROM_IMPL=n
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6

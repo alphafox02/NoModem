@@ -407,7 +407,7 @@ NoModem has no token or coin. Any crypto using its name isn't mine.
 - [How it works](docs/how-it-works.md): the parts and how a connection is set up.
 - [Sockets over LTE](docs/sockets.md): the API (`lte_netif_*`), events and limits for your own app.
 - [Roadmap](docs/roadmap.md): what comes next.
-- [ESP32-S31](docs/esp32s31.md): the scanner on the ESP32-S31 (receive only, preview).
+- [ESP32-S31](docs/esp32s31.md): the scanner, plus lab-tested LTE with DNS, UDP and TCP at 10 MHz.
 
 <details>
 <summary><b>Limits</b></summary>
@@ -416,8 +416,8 @@ NoModem has no token or coin. Any crypto using its name isn't mine.
   read on the chip. The 20 MHz console looks for its frequency too.
   The random access follows the cell's settings (preamble made on the chip; PRACH configurations 0-15).
 - **Boards:** tested on our ESP32-S3-WROOM-1U board. Any ESP32-S3 with 4 MB flash or more should work (same chip
-  and radio); modules with octal flash may need another flash mode in `menuconfig`. The ESP32-S31 runs the
-  scanner only ([ESP32-S31](docs/esp32s31.md)).
+  and radio); modules with octal flash may need another flash mode in `menuconfig`. The ESP32-S31 supports the
+  scanner and experimental 10 MHz lab operation ([ESP32-S31](docs/esp32s31.md)).
 - **Crystal correction per board:** run the scanner once (it stores the value), or set `LTE_BOARD_XTAL_PPB`.
 - **The scanner** received cells in bands 1, 3 and 7 so far. The radio also tunes to 1840-1880, 1930-2020,
   2110-2200, 2350-2360 and 2620-2690 MHz (all or part of bands 2, 4, 23, 25, 30, 66, 70): untested. It names TDD

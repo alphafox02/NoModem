@@ -9,20 +9,28 @@
 static unsigned rach_capture_ul_control(uint64_t msg4_cycle, unsigned *delta, unsigned end,
 				       struct ul_grant_capture captures[ul_saved_captures + 1])
 {
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* Two short control captures fit in one S31 staging bank and still cover all three control symbols. */
+	const bool short_capture = true;
+	const unsigned capture_words = ul_grant_short_words;
+#else
+	const bool short_capture = false;
+	const unsigned capture_words = ul_grant_words;
+#endif
 	uint32_t *storage[2];
 	for (unsigned i = 0; i < ARRAY_SIZE(storage); i++) {
 		size_t capacity;
 		storage[i] = esp_sdr_tx_loop_buf(1 + i, &capacity);
-		if (!storage[i] || capacity < ul_captures_per_bank * ul_grant_words) return 0;
+		if (!storage[i] || capacity < ul_captures_per_bank * capture_words) return 0;
 	}
 	unsigned count = 0;
 	for (; *delta <= end && count <= ul_saved_captures; (*delta)++) {
 		struct ul_grant_capture *capture = &captures[count];
-		if (!rach_capture_ul_at(msg4_cycle, *delta, false, capture)) continue;
+		if (!rach_capture_ul_at(msg4_cycle, *delta, short_capture, capture)) continue;
 		if (count < ul_saved_captures) {
 			uint32_t *words = storage[count / ul_captures_per_bank] +
-				(count % ul_captures_per_bank) * ul_grant_words;
-			memcpy(words, capture->words, ul_grant_words * sizeof(*words));
+				(count % ul_captures_per_bank) * capture_words;
+			memcpy(words, capture->words, capture_words * sizeof(*words));
 			capture->words = words;
 		}
 		count++;
@@ -32,7 +40,14 @@ static unsigned rach_capture_ul_control(uint64_t msg4_cycle, unsigned *delta, un
 
 static bool setup_grant_supported(const struct esp_sdr_ul_grant *grant)
 {
-	return !grant->hopping && !grant->cqi && grant->mcs <= 10;
+	if (grant->hopping || grant->cqi || grant->mcs > 10) return false;
+#if CONFIG_IDF_TARGET_ESP32S31
+	struct esp_sdr_pusch_allocation a = {.bandwidth_prbs = setup_bandwidth_prbs, .mcs = grant->mcs};
+	if (riv_to_rb(grant->riv, a.bandwidth_prbs, &a.rb_start, &a.rb_count)) return false;
+	int size = esp_sdr_pusch_block_size(&a);
+	if (size <= 0 || (unsigned)size > ESP_SDR_PUSCH_STREAM_MAX_BYTES) return false;
+#endif
+	return true;
 }
 
 static bool setup_grant_has_tb(const struct esp_sdr_ul_grant *grant)
@@ -208,11 +223,16 @@ static void ta_ack_row(struct lte_ue *ue, struct rach_setup_uplink *setup, unsig
 	ue->ta_ack.aim = 0;
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+/* Shared by speculative and live preparation on the serialized radio task. */
+static uint8_t setup_mac[ESP_SDR_PUSCH_STREAM_MAX_BYTES];
+#endif
+
 /* retx: 0 a send on this subframe's DCI, -1 a non-adaptive retransmission, k > 0 NAR copy k of the DCI sent
  * at delta - 8k (maxHARQ-Tx checked by the caller). */
 static int rach_stage_setup(struct lte_ue *ue, const struct rach_setup_uplink *setup,
 			    const struct esp_sdr_ul_grant *grant, int retx, unsigned delta, int *rb,
-			    struct s3_lte_srb1_tb *block)
+			    struct s3_lte_srb1_tb *block, bool *restored)
 {
 	struct esp_sdr_pusch_allocation allocation = {
 		.rnti = setup->rar->temp_crnti, .mcs = grant->mcs, .pci = (uint16_t)esp_sdr_dl_get_pci(),
@@ -226,8 +246,14 @@ static int rach_stage_setup(struct lte_ue *ue, const struct rach_setup_uplink *s
 	/* HARQ-ACK for the TA CE only on the target row, never with a CQI. */
 	if (setup->ta_on && delta == ue->ta_ack.aim) allocation.ack_len = 1;
 	int size = esp_sdr_pusch_block_size(&allocation);
+#if CONFIG_IDF_TARGET_ESP32S31
+	uint8_t *mac = setup_mac;
+	if (size > (int)sizeof(setup_mac)) return -EMSGSIZE;
+#else
 	uint8_t mac[176];	/* 8 PRB at MCS 10: 173 */
-	if (size <= 0 || size > sizeof(mac)) return -EMSGSIZE;
+	if (size > (int)sizeof(mac)) return -EMSGSIZE;
+#endif
+	if (size <= 0) return -EMSGSIZE;
 	unsigned process = (delta + 4U) % S3_LTE_FDD_UL_HARQ_PROCESSES;
 	int dci_rv = retx >= 0 ? s3_lte_srb1_dci_rv(grant->mcs) : S3_LTE_SRB1_RV_NONADAPTIVE;
 	int consumed = s3_lte_srb1_prepare(&setup->tx, process, grant->ndi, dci_rv, mac, size, block);
@@ -237,6 +263,15 @@ static int rach_stage_setup(struct lte_ue *ue, const struct rach_setup_uplink *s
 		if (ret != 0) return ret;
 	}
 	allocation.rv = block->rv;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The live DCI determines the process and NDI. Compare the resulting MAC
+	 * bytes and all waveform parameters before using an earlier render. */
+	if (restored && retx == 3 && msg3_real_recall(&allocation, mac, size, setup->options->msg3_cfo_hz)) {
+		*restored = true;
+		*rb = allocation.rb_start;
+		return consumed;
+	}
+#endif
 	ret = esp_sdr_pusch_encode_staged(&allocation, mac, size);
 	if (ret == 0) ret = msg3_real_stage_begin((float)setup->options->msg3_cfo_hz);
 	if (ret != 0) return ret;
@@ -323,9 +358,25 @@ bool rach_find_setup_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, un
 	unsigned delta = first, scans = 0;
 	bool found = false;
 	struct ul_grant_capture captures[ul_saved_captures + 1];
-	/* Not on a late eNodeB: its only grant would pass while these are decoded. */
-	unsigned count = rach_late(ue) ? 0 : rach_capture_ul_control(setup->msg4_cycle, &delta,
-								     MIN(first + ul_saved_captures, end), captures);
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* Only the captures that are copied out: the reordering below decodes a copy first, and its work arrays would
+	 * overwrite a capture left in the RX scratch bank. The scan after the batch picks up the next subframe. */
+	const unsigned batch_end = MIN(first + ul_saved_captures - 1U, end);
+#else
+	const unsigned batch_end = MIN(first + ul_saved_captures, end);
+#endif
+	unsigned count = rach_capture_ul_control(setup->msg4_cycle, &delta, batch_end, captures);
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The lab scheduler answers SR at SR+4. Decode that capture first when
+	 * scanning from SR+2, retaining all other candidates on a miss. */
+	for (unsigned i = 0; i < count; i++) {
+		if (captures[i].delta != first + 2U) continue;
+		struct ul_grant_capture newest = captures[count - 1U];
+		captures[count - 1U] = captures[i];
+		captures[i] = newest;
+		break;
+	}
+#endif
 	while (count > 0 && !found) {
 		const struct ul_grant_capture *capture = &captures[--count];
 		struct ul_grant_decode result;
@@ -334,6 +385,25 @@ bool rach_find_setup_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, un
 		const bool decoded = rach_read_ul_grant_until(ue, setup->rar, setup->msg4_subframe, capture, &result, true);
 		found = decoded && setup_scan_grant(setup, capture->delta, &result.grant, grant, seed);
 	}
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* While a BSR still shows data, srsRAN re-grants on one HARQ process after maxHARQ-Tx (4) failed tries: a new
+	 * DCI every 32 subframes from the last one. The sparse scan below decodes about one subframe in three and
+	 * often misses that single grant, so look at the predicted subframes first. */
+	if (!found && setup->last_grant != 0U) {
+		unsigned at = setup->last_grant;
+		if (at < delta) at += (delta - at + setup_regrant_period - 1U) / setup_regrant_period * setup_regrant_period;
+		for (; !found && at <= end; at += setup_regrant_period) {
+			struct ul_grant_capture capture;
+			struct ul_grant_decode result;
+			if (!rach_capture_ul_at(setup->msg4_cycle, at, false, &capture)) continue;
+			scans++;
+			checked[at % S3_LTE_FDD_UL_HARQ_PROCESSES] = (uint16_t)at;
+			found = rach_read_ul_grant_until(ue, setup->rar, setup->msg4_subframe, &capture, &result, true) &&
+				setup_scan_grant(setup, at, &result.grant, grant, seed);
+			delta = at + 1U;
+		}
+	}
+#endif
 	if (!found) found = rach_scan_setup_seed(ue, setup, delta, end, checked, grant, seed, &scans);
 	setup->step = S3_LTE_FDD_UL_HARQ_PROCESSES;
 	setup->seed_scans = (uint8_t)MIN(scans, UINT8_MAX);
@@ -367,11 +437,14 @@ static inline void setup_sent(struct rach_setup_uplink *setup, unsigned delta,
 
 /* After a PUSCH at delta + 4: PHICH at delta + 8, and the retransmissions it asks for. The next DCI in the
  * same capture (PUSCH at delta + 12) is out of reach: staging needs ~2.8 of the ~2.85 ms left. */
+static bool rach_setup_open(const struct rach_setup_uplink *setup);
+
 static int rach_follow_setup_feedback(struct lte_ue *ue, struct rach_setup_uplink *setup,
 				      struct esp_sdr_ul_grant sent_grant, unsigned delta, int rb, unsigned guess)
 {
 	const unsigned process = (delta + 4U) % S3_LTE_FDD_UL_HARQ_PROCESSES;
 	setup->feedback_dci = false;
+	setup->regrant_at = 0;
 	for (;;) {
 		delta += 8U;
 		uint64_t expected = setup->msg4_cycle + delta * (uint64_t)cycles_per_subframe;
@@ -392,6 +465,20 @@ static int rach_follow_setup_feedback(struct lte_ue *ue, struct rach_setup_uplin
 			esp_sdr_phich_ack(burst.words, burst.count, start, subframe, (unsigned)phich_rb, NULL);
 		(void)setup_nar_feedback(&setup->tx, process, ack, guess);
 		struct esp_sdr_ul_grant grant;
+#if CONFIG_IDF_TARGET_ESP32S31
+		/* srsRAN answers an ACK with the next grant in this same subframe while bytes are owed. Its DCI
+		 * decode is too slow to send on, but the loop can follow the grant's NAR copies (regrant_at). */
+		/* Exact codewords only (a deadline already passed): the soft search can take ~20 ms. */
+		if (ack == 1 && delta <= setup->limit && rach_setup_open(setup) &&
+		    esp_sdr_ul_grant_from_capture_until(burst.words, burst.count, start, subframe,
+							setup->rar->temp_crnti, &grant, sdr_cycles32() | 1U) == 1 &&
+		    setup_grant_has_tb(&grant) && setup_grant_supported(&grant)) {
+			s3_lte_srb1_grant(&setup->tx, process, grant.ndi);
+			remember_setup_grant(setup, process, &grant);
+			setup->feedback_dci = true;
+			setup->regrant_at = (uint16_t)delta;
+		}
+#endif
 		if (ack == 1 || delta > setup->limit) return ack;
 
 		const int adaptive = esp_sdr_ul_grant_from_capture(burst.words, burst.count, start, subframe,
@@ -422,7 +509,7 @@ static int rach_follow_setup_feedback(struct lte_ue *ue, struct rach_setup_uplin
 		if (setup_uci_at(setup, delta) == setup_uci_cqi) return ack;
 		struct s3_lte_srb1_tb block;
 		int next_rb;
-		ret = rach_stage_setup(ue, setup, &grant, adaptive == 1 ? 0 : -1, delta, &next_rb, &block);
+		ret = rach_stage_setup(ue, setup, &grant, adaptive == 1 ? 0 : -1, delta, &next_rb, &block, NULL);
 		if (ret < 0) return ack;
 		ret = msg3_real_stage_finish();
 		if (ret == 0) ret = rach_fire_msg3(target);
@@ -589,6 +676,20 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		}
 		/* nar_due: retransmission k the eNodeB may expect now. */
 		const unsigned nar_due = nar_k;
+#if CONFIG_IDF_TARGET_ESP32S31
+		/* The 10 MHz lab cell gives four opportunities. A wide encode started
+		 * for +8/+16 can overrun the +24 feedback capture. Prepare RV1 once
+		 * and still require a matching live grant or PHICH NACK before TX. */
+		uint32_t seed_rb, seed_width;
+		bool wide = known && !riv_to_rb(setup->grants[process].riv, setup_bandwidth_prbs,
+					       &seed_rb, &seed_width) && seed_width > 8U;
+		const bool wide_reply = !setup->ta_on || (setup->tx.lcid <= 2 && !setup->status_only &&
+							!ue->ta_ack.aim && !setup->tx.submitted);
+		/* Copies 1 and 2 never finish rendering in time (the render does not shrink with the
+		 * width), and starting them leaves copy 3 too little: skip them for every grant. */
+		if (nar_k && !nar_base && nar_k < 3U) continue;
+		if (nar_k > 3U) nar_k = nar = 0;
+#endif
 		if (setup_nar_rv0(ue->nar_votes.dci, ue->nar_votes.nack, nar_due)) nar_k = 0;
 		const unsigned origin_ndi = setup->grants[process].ndi;
 		struct esp_sdr_ul_grant predicted = known ? setup->grants[process] : prior;
@@ -608,10 +709,13 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		struct s3_lte_srb1_tb block = {0};
 		enum setup_uci uci = setup_uci_at(setup, delta);
 		if (setup->ta_on) setup->tx.pad = delta == ue->ta_ack.aim;
+		bool restored = false;
 		int consumed = uci == setup_uci_cqi ? -EAGAIN :
-			rach_stage_setup(ue, setup, &predicted, (int)nar_k, delta, &rb, &block);
+			rach_stage_setup(ue, setup, &predicted, (int)nar_k, delta, &rb, &block, &restored);
 		if (setup->ta_on) setup->tx.pad = false;
-		if (consumed >= 0 && deferred) {
+		if (restored) {
+			deferred = false;
+		} else if (consumed >= 0 && deferred) {
 			uint32_t at = (uint32_t)rach_ul_capture_at(expected, true);
 			msg3_real_stage_until(at - 150U * cycles_per_us);
 		} else if (consumed >= 0) {
@@ -619,7 +723,7 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 			if (ret != 0) consumed = ret;
 		}
 		uint32_t prepared = sdr_cycles_to_us(sdr_cycles32() - started);
-		if (consumed >= 0 && !deferred) setup->prepare_us = prepare_us = prepared;
+		if (consumed >= 0 && !deferred && !restored) setup->prepare_us = prepare_us = prepared;
 
 		struct ul_grant_capture capture;
 		struct ul_grant_decode decoded = {0};
@@ -738,6 +842,14 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		}
 		msg3_real_stage_cancel();
 		const bool nar_sent = (nar_fire || nar_live) && tx == 0;
+#if CONFIG_IDF_TARGET_ESP32S31
+		/* No fifth copy in this cell. Avoid spending another wide render on a
+		 * speculative row after the last NACK, or missing the downlink reply.
+		 * A fired control-only block (the STATUS before the reply) keeps the loop on
+		 * the eNodeB's next grant, which follows 32 ms later. */
+		if (wide && nar_due == 3U && wide_reply && !usable && !setup->feedback_dci &&
+		    ((setup->tx.submitted == 0 && tx != 0) || setup->tx.submitted == setup->tx.length)) break;
+#endif
 		if (usable) {
 			nar = delta;
 			nar_base = row_base;
@@ -745,6 +857,16 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		/* An ACK, unreadable PHICH or DCI ends the NAR sequence; a NACK whose retry did not fit keeps it. */
 		if (tx == 0 && (feedback != 0 || setup->feedback_dci)) nar = 0;
 		else if (nar_k && nar_phich == 2U && !usable && !nar_sent) nar = 0;
+#if CONFIG_IDF_TARGET_ESP32S31
+		if (tx == 0 && setup->regrant_at) {
+			const unsigned next = (setup->regrant_at + 4U) % S3_LTE_FDD_UL_HARQ_PROCESSES;
+			prior = setup->grants[next];
+			setup_rb_vote(&votes, &prior);
+			nar = setup->regrant_at;
+			nar_base = setup_nar_base(&setup->tx, next, prior.ndi);
+			setup->regrant_at = 0;
+		}
+#endif
 		/* A miss is expected after a usable grant not sent on (the eNodeB may retransmit non-adaptively), or a
 		 * NAR row that fired or goes on. */
 		const bool explained = found || nar_sent || (nar_due && nar != 0) ||
@@ -802,7 +924,9 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		}
 	}
 	rach_clear_setup_stage();
-	if (raster) ue->raster.left = setup->last_grant > first ? raster_silent : ue->raster.left - 1U;
+#if CONFIG_IDF_TARGET_ESP32S31
+	memset(setup_mac, 0, sizeof(setup_mac));
+#endif
 	if (setup->ta_on) {
 		/* Drop padding blocks, or an un-ACKed one makes s3_lte_srb1_queue() refuse the next PDU (-EBUSY). */
 		s3_lte_srb1_drop_padding(&setup->tx);
@@ -824,6 +948,62 @@ void rach_send_more(struct lte_ue *ue, struct rach_setup_uplink *setup, struct e
 	setup->retime = true;
 	rach_send_staged_setup(ue, setup, grant, seed);
 	setup->retime = false;
+}
+
+#if CONFIG_IDF_TARGET_ESP32S31
+/* The 10 MHz lab scheduler has answered SR with DCI 0 at +4, RB 2..46,
+ * MCS 0, DMRS 0. The fourth PUSCH is SR + 4 + 4 + 3*8. For SR periods
+ * divisible by 10 ms every possible SR has the same subframe, even if
+ * the render spans multiple periods. This prediction never issues TX. */
+int rach_setup_prerender(const struct rach_setup_uplink *setup, unsigned index)
+{
+	if (index < 15 || index >= 155 || setup->tx.submitted || setup->tx.lcid > 2 ||
+	    setup->tx.phr || (setup->tx.retx && setup->tx.retx->queued)) return -ENOTSUP;
+	unsigned process = S3_LTE_FDD_UL_HARQ_PROCESSES;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		const struct s3_lte_srb1_tb *tb = &setup->tx.harq[i];
+		if (tb->transmissions && !tb->acknowledged) return -ENOTSUP;
+		if (!tb->transmissions && !tb->stale) process = i;
+	}
+	const unsigned sr_sf = (index - 15U) % 10U;
+	const struct esp_sdr_pusch_allocation a = {
+		.rnti = setup->rar->temp_crnti, .pci = ESP_SDR_DL_PCI, .bandwidth_prbs = setup_bandwidth_prbs,
+		.rb_start = 2, .rb_count = 45, .slot = 2U * ((sr_sf + 32U) % 10U), .rv = 1,
+	};
+	const int size = esp_sdr_pusch_block_size(&a);
+	if (size <= 0 || size > (int)sizeof(setup_mac)) return -EMSGSIZE;
+	if (process == S3_LTE_FDD_UL_HARQ_PROCESSES) return -ENOTSUP;
+	/* Use an idle process. Preparation is read-only, and the live
+	 * block is prepared again with the actual process before recall. */
+	struct s3_lte_srb1_tb block;
+	int bytes = s3_lte_srb1_prepare(&setup->tx, process, 0, 0, setup_mac, size, &block);
+	if (bytes < 0) return bytes;
+	/* A standalone RLC STATUS is a real block consuming zero PDCP bytes. */
+	if (!bytes && !block.control) return -ENODATA;
+	int ret = msg3_real_prerender(&a, setup_mac, size, setup->options->msg3_cfo_hz, ul_grant_words);
+	memset(setup_mac, 0, sizeof(setup_mac));
+	return ret;
+}
+#endif
+
+static int setup_request_sr(struct lte_ue *ue, const struct rach_setup_uplink *setup,
+			    const struct esp_sdr_rrc_setup_sr *sr, const uint8_t *msg4, size_t length)
+{
+	if (!sr->sr_present) return -ENOMSG;
+	if (sr->index > 14 && setup->msg4_sfn >= 0) {
+		/* Longer SR periods depend on the radio frame as well as the subframe. */
+		const unsigned msg4_tti = 10U * (unsigned)setup->msg4_sfn + setup->msg4_subframe;
+#if CONFIG_IDF_TARGET_ESP32S31
+		if (!setup->tx.submitted) {
+			(void)rach_setup_prerender(setup, sr->index);
+		}
+#endif
+		const int ret = rach_request_sr_ded(ue, setup->options, setup->rar, setup->msg4_subframe,
+						    msg4_tti, setup->msg4_cycle, sr->resource, sr->index);
+		return ret;
+	}
+	return rach_request_sr(ue, setup->options, setup->rar, setup->msg4_subframe, setup->msg4_cycle,
+			       msg4, length);
 }
 
 SDR_NOINLINE void rach_probe_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
@@ -865,57 +1045,74 @@ SDR_NOINLINE void rach_probe_staged_setup(struct lte_ue *ue, struct rach_setup_u
 	}
 	struct esp_sdr_ul_grant grant;
 	unsigned seed;
-	bool sent = false;
+	bool seeded = false;  /* A grant started the loop. Only tx.submitted counts actual payload bytes. */
+	int sr_delta = -ENOMSG;
 	setup->stop_dry = sr.sr_present;
 	if (ack_repeat >= 0 && !ue->raster.left) {
 		unsigned first = (unsigned)ack_repeat + post_ack_first_grant;
 		unsigned end = (unsigned)ack_repeat + post_ack_last_grant;
 		if (rach_find_setup_seed(ue, setup, first, end, &grant, &seed)) {
 			rach_send_staged_setup(ue, setup, grant, seed);
-			sent = true;
+			seeded = true;
 		}
 	}
-	if (!sent && !ue->raster.left) {
-		/* The eNodeB grants the C-RNTI from Msg4 + 1..7 without an SR; the only way when rach_request_sr() cannot. */
-		const unsigned wait = rach_late(ue) ? 24U : sr.sr_present && sr.index <= 14U ? 64U : 128U;
-		if (rach_find_setup_seed(ue, setup, 2U, wait, &grant, &seed)) {
+	if (!seeded) {
+		/* The eNodeB grants the C-RNTI from Msg4 + 1..7 without an SR. */
+		if (rach_find_setup_seed(ue, setup, 2U, 64U, &grant, &seed)) {
 			rach_send_staged_setup(ue, setup, grant, seed);
-			sent = true;
+			seeded = true;
 		}
 	}
-	/* No usable grant yet, or SetupComplete not all PHICH-ACKed (the eNodeB's grants can run out mid-reply): SR. */
-	for (unsigned rounds = 0, idle = 0;
+	if (!seeded) {
+		/* No usable grant yet: ask for one (SR). */
+		sr_delta = setup_request_sr(ue, setup, &sr, msg4, length);
+		unsigned first = sr_delta >= 0 ? (unsigned)sr_delta + 2U : 2U;
+		unsigned end = MIN(first + 64U, setup_grant_limit);
+		if (rach_find_setup_seed(ue, setup, first, end, &grant, &seed)) {
+			rach_send_staged_setup(ue, setup, grant, seed);
+			seeded = true;
+		}
+	}
+	/* SetupComplete not all PHICH-ACKed: SR again (the eNodeB's grants can run out mid-reply). */
+	for (unsigned rounds = 0, idle = seeded ? 0 : 1;
 	     rach_retry_due(setup->stop_dry, rounds, idle, setup->tx.acknowledged, setup->tx.length); rounds++) {
 		const size_t acked = setup->tx.acknowledged;
-		const int at = rach_request_sr(ue, setup->options, setup->rar, setup->msg4_subframe,
-					       setup->msg4_cycle, msg4, length);
+		const int at = setup_request_sr(ue, setup, &sr, msg4, length);
 		if (at < 0) break;
-		if (rach_find_sr_seed(ue, setup, (unsigned)at, &grant, &seed)) {
-			rach_send_more(ue, setup, grant, seed, seed + setup_retry_grants);
-			sent = true;
+		if (sr_delta < 0) sr_delta = at;
+		if (rach_find_setup_seed(ue, setup, (unsigned)at + 2U, (unsigned)at + 42U, &grant, &seed)) {
+			if (seeded) {
+				rach_send_more(ue, setup, grant, seed, seed + setup_retry_grants);
+			} else {
+				setup->limit = MAX(setup->limit, seed + setup_retry_grants);
+				rach_send_staged_setup(ue, setup, grant, seed);
+			}
+			seeded = true;
 		}
 		/* A late eNodeB grants once per SR, in a subframe not known yet: all the rounds to meet it. */
-		if (sent || !rach_late(ue)) idle = setup->tx.acknowledged > acked ? 0 : idle + 1;
+		if (seeded || !rach_late(ue)) idle = setup->tx.acknowledged > acked ? 0 : idle + 1;
 	}
 	/* The rounds gave up with bytes un-ACKed: scan on to Msg4 + 500. */
-	const bool gave_up = setup->stop_dry && sent && setup->tx.acknowledged < setup->tx.length;
+	const bool gave_up = setup->stop_dry && seeded && setup->tx.acknowledged < setup->tx.length;
 	setup->stop_dry = false;
 	const unsigned now = (unsigned)((sdr_cycles64() - setup->msg4_cycle) / cycles_per_subframe);
 	if (gave_up && now + 2U < setup_grant_limit &&
 	    rach_find_setup_seed(ue, setup, now + 2U, setup_grant_limit, &grant, &seed)) {
 		rach_send_more(ue, setup, grant, seed, setup_grant_limit);
 	}
-	if (sent) {
-		ue->facts.setup_submitted = (uint16_t)setup->tx.submitted;
-		ue->facts.setup_acked = (uint16_t)setup->tx.acknowledged;
-		ue->facts.setup_total = (uint16_t)setup->tx.length;
-	}
-	bool listen = sent && setup->tx.submitted > 0;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* End the scratch loan before a full downlink capture can use it. */
+	msg3_real_stage_cancel();
+	memset(setup_mac, 0, sizeof(setup_mac));
+#endif
+	bool listen = seeded && setup->tx.submitted > 0;
 	if (listen) rach_dl_session(ue, setup, msg4, length);
 	/* All output after the radio work: USB writes inside it cost grant slots. */
-	if (!sent) {
-		lte_print(ue, "lte: no uplink grant after Msg4");
+	if (!seeded) {
+		lte_print(ue, "lte: no usable uplink grant after Msg4");
 		lte_note_sub(ue, LTE_NOTE_NO_SEED, setup->seed_scans);
+	} else if (!listen) {
+		lte_print(ue, "lte: uplink grant accepted, no SetupComplete bytes submitted");
 	}
 	const struct s3_lte_bearer *bearer = s3_softsim_bearer();
 	if (listen && bearer) {

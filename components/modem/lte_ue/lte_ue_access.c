@@ -23,6 +23,17 @@
 extern struct rach_session session;
 
 int cycles_per_subframe = 1000 * cycles_per_us;
+#if CONFIG_IDF_TARGET_ESP32S31
+/* The radio serializes access attempts. Retain the matched Msg4 until the capture and decode calls unwind. */
+static struct {
+	struct esp_sdr_rar rar;
+	uint64_t cycle;
+	unsigned subframe;
+	int ack_result;
+	size_t length;
+	uint8_t pdu[ESP_SDR_MSG4_CODEBLOCK_BYTES];
+} pending_msg4;
+#endif
 
 int rach_request_sr(struct lte_ue *ue, const struct rach_options *options,
 			   const struct esp_sdr_rar *rar, int subframe, uint64_t msg4_cycle,
@@ -83,7 +94,7 @@ int rach_request_sr_ded(struct lte_ue *ue, const struct rach_options *options, c
 
 static bool rach_handle_msg4(struct lte_ue *ue, const struct rar_capture *candidate,
 			     const struct esp_sdr_rar *rar, const struct rach_options *options,
-			     bool report_miss)
+			     bool report_miss, bool from_span)
 {
 	const struct esp_sdr_rx_burst *burst = &candidate->burst;
 	uint64_t expected = candidate->cycle;
@@ -92,8 +103,19 @@ static bool rach_handle_msg4(struct lte_ue *ue, const struct rar_capture *candid
 	uint16_t rnti = rar->temp_crnti;
 	uint8_t pdu[ESP_SDR_MSG4_CODEBLOCK_BYTES];
 	int grant_cce;
-	int length = esp_sdr_msg4_from_capture(burst->words, (int)burst->count, start, subframe, rnti,
-					      pdu, sizeof(pdu), &grant_cce);
+	int length;
+#if CONFIG_IDF_TARGET_ESP32S31
+	if (from_span) {
+		length = esp_sdr_msg4_from_span_segment(burst->words, (int)burst->count, start, subframe, rnti,
+							pdu, sizeof(pdu), &grant_cce);
+	} else
+#else
+	(void)from_span;
+#endif
+	{
+		length = esp_sdr_msg4_from_capture(burst->words, (int)burst->count, start, subframe, rnti,
+						   pdu, sizeof(pdu), &grant_cce);
+	}
 	if (grant_cce >= 0) ue->msg4_at = (uint8_t)(subframe + 1U);
 	int matched = length > 0 ? esp_sdr_msg4_matches_request(pdu, length, options->ccch) : 0;
 	if (!report_miss && matched != 1 && length >= 0) return false;
@@ -115,16 +137,28 @@ static bool rach_handle_msg4(struct lte_ue *ue, const struct rar_capture *candid
 		ack_repeat = rach_send_pucch(options, &cfg, true, target);
 	}
 	if (matched == 1) {
+#if CONFIG_IDF_TARGET_ESP32S31
+		if (!ue->knock.trying) {
+			pending_msg4.rar = updated;
+			pending_msg4.cycle = expected;
+			pending_msg4.subframe = subframe;
+			pending_msg4.ack_result = ack_repeat;
+			pending_msg4.length = (size_t)length;
+			memcpy(pending_msg4.pdu, pdu, pending_msg4.length);
+		}
+#else
 		struct rach_setup_uplink setup = {
 			.options = options, .rar = &updated, .msg4_cycle = expected,
 			.msg4_subframe = subframe,
 		};
 		rach_probe_staged_setup(ue, &setup, pdu, length, ack_repeat);
+#endif
 	}
 	if (length > 0 && matched != 1) lte_note(ue, LTE_NOTE_MSG4_OTHER);
 	return matched == 1;
 }
 
+#if !CONFIG_IDF_TARGET_ESP32S31
 /* Msg4 repeats every 8 subframes: when both captures of the aimed pair come too late, aim 8 later
  * (msg4_aim_pairs in all); an empty decoded pair ends the aim. */
 static bool rach_capture_msg4_candidate(struct lte_ue *ue, const struct rar_capture *capture,
@@ -143,8 +177,8 @@ static bool rach_capture_msg4_candidate(struct lte_ue *ue, const struct rar_capt
 				memcpy(saved, first.burst.words, first.burst.count * sizeof(*saved));
 				first.burst.words = saved;
 				int next = rach_receive_msg4(capture, at + 1, ESP_SDR_SAMPLES_MAX, &second);
-				caught = rach_handle_msg4(ue, &first, rar, options, true) ||
-					 (next == 0 && rach_handle_msg4(ue, &second, rar, options, true));
+				caught = rach_handle_msg4(ue, &first, rar, options, true, false) ||
+					 (next == 0 && rach_handle_msg4(ue, &second, rar, options, true, false));
 				break;
 			}
 		}
@@ -152,12 +186,13 @@ static bool rach_capture_msg4_candidate(struct lte_ue *ue, const struct rar_capt
 			ret = rach_receive_msg4(capture, at + 1, ESP_SDR_SAMPLES_MAX, &first);
 		}
 		if (ret == 0) {
-			caught = rach_handle_msg4(ue, &first, rar, options, true);
+			caught = rach_handle_msg4(ue, &first, rar, options, true, false);
 			break;
 		}
 	}
 	return caught;
 }
+#endif
 
 /* The rest of the contention window, one subframe at a time. A late eNodeB repeats Msg4 every frame: where it was last
  * met, else each subframe that can carry it once, then again. */
@@ -176,15 +211,51 @@ static void rach_scan_msg4(struct lte_ue *ue, const struct rar_capture *rar_capt
 		captured++;
 		seen |= 1U << sf;
 		if (seen == 0x3ffU) seen = options->common.mbsfn;
-		if (rach_handle_msg4(ue, &candidate, rar, options, false)) return;
+		if (rach_handle_msg4(ue, &candidate, rar, options, false, false)) return;
 	}
 	lte_print(ue, "rach_msg3: contention timer expired, checked %u additional subframes", captured);
 }
+
+#if CONFIG_IDF_TARGET_ESP32S31
+static bool rach_capture_msg4_span(struct lte_ue *ue, const struct rar_capture *rar_capture, unsigned first,
+				   const struct esp_sdr_rar *rar, const struct rach_options *options)
+{
+	const uint64_t first_subframe = rar_capture->cycle + (uint64_t)first * cycles_per_subframe;
+	const uint64_t at = first_subframe - msg4_capture_lead_us * cycles_per_us;
+	if (sdr_cycles64() >= at) return false;
+
+	/* Three 960 us segments start 20, 60 and 100 us before their respective subframes. Each keeps the
+	 * full control region and the early PDSCH symbols. Capture them all before running a decoder. */
+	struct esp_sdr_rx_span span = {0};
+	int ret = esp_sdr_rx_capture_span_at(ESP_SDR_RATE_16MSPS, ESP_SDR_RX_SPAN_MAX, at, 6000,
+					    NULL, NULL, &span);
+	if (ret != 0 || span.segs != ESP_SDR_RX_SPAN_BANKS) return false;
+	const uint32_t cycles_per_sample = sdr_cycles_per_sec() / esp_sdr_rx_rate_hz(ESP_SDR_RATE_16MSPS);
+	uint64_t observed = span.t0;
+	for (unsigned i = 0; i < span.segs; i++) {
+		struct rar_capture candidate = {
+			.cycle = first_subframe + i * cycles_per_subframe,
+			.subframe = (rar_capture->subframe + first + i) % 10U,
+			.burst = {.words = (uint32_t *)span.seg[i].words, .count = span.seg[i].count},
+		};
+		candidate.start = rach_fft_start(candidate.cycle, observed);
+		if (rach_handle_msg4(ue, &candidate, rar, options, false, true)) return true;
+		observed += (uint64_t)span.seg[i].count * cycles_per_sample;
+	}
+	return false;
+}
+#endif
 
 static void rach_observe_tx_feedback(struct lte_ue *ue, const struct rar_capture *capture,
 				     uint32_t tx_delta_sf, uint32_t rb, const struct esp_sdr_rar *rar,
 				     const struct rach_options *options)
 {
+#if CONFIG_IDF_TARGET_ESP32S31
+	(void)rb;
+	/* The eNB can send Msg4 at +5, +6 or +7. Decoding the earlier PHICH would run past those slots. */
+	if (rach_capture_msg4_span(ue, capture, tx_delta_sf + 5U, rar, options)) return;
+	rach_scan_msg4(ue, capture, tx_delta_sf + 8U, tx_delta_sf + options->common.contention_timer, rar, options);
+#else
 	uint32_t delta_sf = tx_delta_sf + 4;
 	struct rar_capture feedback = {
 		.cycle = capture->cycle + delta_sf * cycles_per_subframe,
@@ -224,10 +295,11 @@ static void rach_observe_tx_feedback(struct lte_ue *ue, const struct rar_capture
 	int ack = esp_sdr_phich_ack(feedback.burst.words, feedback.burst.count, start, feedback.subframe, rb,
 				    &correlation);
 	for (unsigned i = 0; i < looks; i++) {
-		if (rach_handle_msg4(ue, &look[i], rar, options, false)) return;
+		if (rach_handle_msg4(ue, &look[i], rar, options, false, false)) return;
 	}
 	if (ack == 1 && rach_capture_msg4_candidate(ue, capture, delta_sf + rach_msg4_after_phich, rar, options)) return;
 	rach_scan_msg4(ue, capture, delta_sf + 1U, tx_delta_sf + options->common.contention_timer, rar, options);
+#endif
 }
 
 static int rach_harq_retry(struct lte_ue *ue, const struct esp_sdr_rar *rar,
@@ -236,13 +308,18 @@ static int rach_harq_retry(struct lte_ue *ue, const struct esp_sdr_rar *rar,
 {
 	static const uint8_t redundancy_versions[] = {2, 3, 1, 0};
 	/* FDD feedback four subframes after each Msg3; retries 8 subframes apart, RV 0, 2, 3, 1. */
-	int retries = rach_msg3_retry;
-	uint32_t tx_delta_sf = initial_delta + 8U * (uint32_t)retries;
+	const unsigned retries = rach_msg3_retry_index(options);
+	uint32_t tx_delta_sf = initial_delta + 8U * retries;
 	uint32_t slot = 2U * ((capture->subframe + tx_delta_sf) % 10U);
 	uint32_t rv = redundancy_versions[retries - 1];
 	int ret = rach_encode_request(rar, options, rb, length, mcs, slot, rv);
 	if (ret == 0) ret = msg3_real_stage_begin((float)options->msg3_cfo_hz);
-	if (ret != 0) return ret;
+	if (ret != 0) {
+#if CONFIG_IDF_TARGET_ESP32S31
+		lte_print(ue, "rach_msg3: rnti=0x%04x staging start failed (%d)", rar->temp_crnti, ret);
+#endif
+		return ret;
+	}
 
 	ret = msg3_real_stage_finish();
 
@@ -295,7 +372,9 @@ static int rach_decode_and_send(struct lte_ue *ue, const struct rach_options *op
 					     capture->start, capture->subframe, prach_ra_rnti(options->prach_subframe),
 					     pdu, sizeof(pdu));
 	if (ret <= 0) {
+#if !CONFIG_IDF_TARGET_ESP32S31
 		lte_print(ue, "rach_msg3: RAR SF%d decode result=%d", capture->subframe, ret);
+#endif
 		return ret < 0 ? ret : -ENOMSG;
 	}
 	struct esp_sdr_rar rars[ESP_SDR_RAR_MAX_RESPONSES];
@@ -325,8 +404,10 @@ static int rach_decode_and_send(struct lte_ue *ue, const struct rach_options *op
 		}
 	} else {
 		ret = -ENOMSG;
+#if !CONFIG_IDF_TARGET_ESP32S31
 		lte_print(ue, "rach_msg3: no RAR for preamble %ld in SF%d",
 			    options->rapid, capture->subframe);
+#endif
 	}
 	return ret;
 }
@@ -351,23 +432,39 @@ static int rach_receive_rar_pair(struct lte_ue *ue, const struct rach_options *o
 		memcpy(saved, first.burst.words, first.burst.count * sizeof(*saved));
 		first.burst.words = saved;
 	}
-	int next = rach_capture_response(ue, options, prach_cycle, subframe + 1U, false, &second);
-	struct rach_response response = {.delay = (uint8_t)delay};
+	int next = rach_capture_response(ue, options, prach_cycle, prach_rar_subframe(options->prach_subframe, 1), false,
+					 &second);
+	struct rach_response response = {0};
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The lab eNB answers in the second subframe. Try it first so a soft-decode miss in the earlier window
+	 * cannot consume the preparation time. Keep the earlier capture for cells that answer there. */
+	if (next == 0) {
+		const int second_ret = rach_decode_and_send(ue, options, &second, &response);
+		if (response.matched || !have_first) return second_ret;
+	}
+	if (have_first) return rach_decode_and_send(ue, options, &first, &response);
+#else
 	if (have_first) {
 		ret = rach_decode_and_send(ue, options, &first, &response);
 		if (response.matched) return ret;
 	}
 	response.delay++;
 	if (next == 0) return rach_decode_and_send(ue, options, &second, &response);
-	lte_print(ue, "rach_msg3: RAR SF%u capture failed (%d)", (subframe + 1U) % 10U, next);
+#endif
+	lte_print(ue, "rach_msg3: RAR SF%u capture failed (%d)", prach_rar_subframe(options->prach_subframe, 1) % 10U,
+		  next);
 	return have_first ? ret : next;
 }
 
 /* Msg3's DMRS for the slot that follows a PRACH in options->prach_subframe, made ahead of the RAR. */
 static int rach_prepare_dmrs(const struct lte_ue *ue, const struct rach_options *options)
 {
-	return msg3_real_prepare_dmrs(3, prach_msg3_slot(options->prach_subframe, MAX(ue->rar.at, 4U), rach_msg3_retry),
-				      (unsigned)esp_sdr_dl_get_pci());
+	unsigned slot = prach_msg3_slot(options->prach_subframe, rach_msg3_retry_index(options));
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* Match the preferred RAR window for a grant without UL delay. */
+	slot = (slot + 2U) % 20U;
+#endif
+	return msg3_real_prepare_dmrs(3, slot, ESP_SDR_DL_PCI);
 }
 
 static int rach_attempt(struct lte_ue *ue, struct rach_options *options, const struct lte_prach_fixture *preamble)
@@ -390,6 +487,18 @@ static int rach_attempt(struct lte_ue *ue, struct rach_options *options, const s
 	return rach_receive_rar_pair(ue, options, prach_cycle);
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+static SDR_NOINLINE void rach_start_pending_setup(struct lte_ue *ue, const struct rach_options *options)
+{
+	struct rach_setup_uplink setup = {
+		.options = options, .rar = &pending_msg4.rar, .msg4_cycle = pending_msg4.cycle,
+		.msg4_subframe = pending_msg4.subframe,
+	};
+	rach_probe_staged_setup(ue, &setup, pending_msg4.pdu, pending_msg4.length, pending_msg4.ack_result);
+	pending_msg4.length = 0;
+}
+#endif
+
 int rach_run(struct lte_ue *ue, struct rach_options *options)
 {
 	/* A session ends with its attempt; a knock try keeps it. */
@@ -401,20 +510,11 @@ int rach_run(struct lte_ue *ue, struct rach_options *options)
 	if (ret != 0) {
 		return ret;
 	}
-	/* -ERANGE (a PLL setting outside its window) is not an error here. */
-	ret = esp_sdr_set_freq_corr_ppb(ue->config.xtal_ppb);
-	if (ret != 0 && ret != -ERANGE) {
-		lte_error(ue, "rar_catch: cal %d", ret);
-		return ret;
-	}
-	esp_sdr_fastlock_enable(1);
-	lte_note(ue, LTE_NOTE_SYNC);
-	if (!ue->knock.trying) {
-		ret = rach_apply_system_info(ue, options);
-		if (ret != 0) return ret;
-	}
-	ret = rach_prepare_dmrs(ue, options);	/* the cell's number is known now */
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* SIB2 tells us whether the cell supports the later opportunity. */
+	ret = rach_prepare_dmrs(options);
 	if (ret != 0) return ret;
+#endif
 	/* Cache the corrected UL PLL profiles before the timed sequence. */
 	ret = rach_tune(ue, "UL", cell_ul_mhz);
 	if (ret != 0) {
@@ -424,5 +524,14 @@ int rach_run(struct lte_ue *ue, struct rach_options *options)
 	if (ret != 0) {
 		return ret;
 	}
+#if CONFIG_IDF_TARGET_ESP32S31
+	if (!ue->knock.trying) pending_msg4.length = 0;
+	ret = rach_attempt(ue, options, preamble);
+	if (ret == 0 && !ue->knock.trying && pending_msg4.length != 0U) {
+		rach_start_pending_setup(ue, options);
+	}
+	return ret;
+#else
 	return rach_attempt(ue, options, preamble);
+#endif
 }

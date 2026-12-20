@@ -189,6 +189,8 @@ struct rach_setup_uplink {
 	int msg4_sfn;	/* SFN of the Msg4 subframe, -1 if the frame timing is unknown */
 	uint8_t seed_scans;	/* captures decoded by the last rach_find_setup_seed() */
 	bool feedback_dci;
+	/* S31: the subframe of a new grant read in an ACK's feedback capture (0 none); the loop follows its copies. */
+	uint16_t regrant_at;
 	/* The eNodeB's last DTX answer was ACK with an adaptive DCI: its retransmissions come with a DCI at RV 0. */
 	bool nar_adaptive;
 	/* Only tx.control (our RLC STATUS); ends once that block is ACKed or out of transmissions. */
@@ -221,6 +223,7 @@ enum {
 	setup_retry_listens = 6, setup_retry_listen_ms = 150,
 	/* Re-acquisition scan after a miss: about eight captures at a stride of 3. */
 	setup_rephase_span = 24,
+	setup_regrant_period = 32,	/* srsRAN: a new DCI after maxHARQ-Tx (4) x 8 subframes */
 	setup_save_rx_us = 80,
 	/* Shift lead: restore (80) + CPU0 symbol 0 (~85) + fire (460) + 40 = ~670 us. Fire lead: 388 us was late,
 	 * 441 us worked. */
@@ -361,6 +364,9 @@ int rach_request_sr_ded(struct lte_ue *ue, const struct rach_options *options, c
 int rach_run(struct lte_ue *ue, struct rach_options *options);
 
 /* lte_ue_setup.c */
+#if CONFIG_IDF_TARGET_ESP32S31
+int rach_setup_prerender(const struct rach_setup_uplink *setup, unsigned index);
+#endif
 bool rach_find_setup_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, unsigned first, unsigned end,
 				 struct esp_sdr_ul_grant *grant, unsigned *seed);
 /* The seed for the send after the SR at sr: found, or the known raster's (nothing captured). */

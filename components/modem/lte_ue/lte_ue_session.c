@@ -9,6 +9,13 @@
 /* SRB1's RLC resend record (DRAM: RTC slow memory is full); keeps one reply back in the unused store slot. */
 static uint8_t srb1_prev[40];
 
+#if CONFIG_IDF_TARGET_ESP32S31
+static struct {
+	uint64_t msg5_anchor;
+	uint16_t rnti;
+} msg5_timing;
+#endif
+
 struct rach_session session;
 /* Hold mode: packet 0 is polled every dl_hold_poll_ms. */
 static bool hold_poll;
@@ -142,7 +149,7 @@ static struct {
 	bool last_sent, last_seed;
 } hold_sr;
 
-static int rach_sr(struct lte_ue *ue, struct rach_setup_uplink *setup, const uint8_t *msg4, size_t length)
+static int rach_sr(struct lte_ue *ue, struct rach_setup_uplink *setup, const uint8_t *msg4, size_t length, bool reply)
 {
 	const struct s3_lte_ded *d = s3_softsim_ded();
 	if (d && d->cqi) {
@@ -155,8 +162,24 @@ static int rach_sr(struct lte_ue *ue, struct rach_setup_uplink *setup, const uin
 	if (ded && hold_sr.last_sent && !hold_sr.last_seed) hold_sr.other ^= 1U;
 	const bool use = ded && !hold_sr.other;
 	const uint16_t tti0 = (uint16_t)(setup->msg4_sfn >= 0 ? 10U * (unsigned)setup->msg4_sfn + setup->msg4_subframe : 0xffffU);
-	const int sr = use ? rach_request_sr_ded(ue, setup->options, setup->rar, setup->msg4_subframe, tti0,
-						 setup->msg4_cycle, d->sr_resource, d->sr_index) :
+	bool timed = use;
+	unsigned resource = use ? d->sr_resource : 0, index = use ? d->sr_index : 0;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* Before reconfiguration, retain the long-period SR from Msg4. */
+	struct esp_sdr_rrc_setup_sr initial;
+	if (!use && setup->msg4_sfn >= 0 &&
+	    esp_sdr_msg4_setup_request(msg4, length, setup->options->ccch, &initial) == 1 &&
+	    initial.sr_present && initial.index > 14) {
+		timed = true;
+		resource = initial.resource;
+		index = initial.index;
+	}
+	if (timed && reply) (void)rach_setup_prerender(setup, index);
+#else
+	(void)reply;
+#endif
+	const int sr = timed ? rach_request_sr_ded(ue, setup->options, setup->rar, setup->msg4_subframe, tti0,
+						    setup->msg4_cycle, resource, index) :
 			     rach_request_sr(ue, setup->options, setup->rar, (int)setup->msg4_subframe, setup->msg4_cycle,
 					     msg4, length);
 	if (sr >= 0) {
@@ -469,7 +492,7 @@ static SDR_NOINLINE void rach_dl_resend(struct lte_ue *ue, struct rach_setup_upl
 	s3_lte_srb1_resend_arm(tx, true);
 	setup->no_ta_hold = s3_lte_up_watching(s3_softsim_udp());
 	for (unsigned attempt = 0; attempt < 2U; attempt++) {
-		sr = rach_sr(ue, setup, msg4, length);
+		sr = rach_sr(ue, setup, msg4, length, false);
 		if (sr < 0) break;
 		struct esp_sdr_ul_grant grant;
 		unsigned first;
@@ -512,6 +535,27 @@ static SDR_NOINLINE bool rach_knock_owed(struct lte_ue *ue, struct rach_setup_up
 		dl->udp_at = (uint16_t)(rach_after_msg4(setup->msg4_cycle) + dl_udp_wait_ms);
 		rach_ac_start(ue, setup, dl);
 	}
+	return true;
+}
+
+/* The answer timer: no answer S3_LTE_KNOCK_ANSWER_MS after the query: one knock stop (a live check by SR
+ * first). True when the stop ran. */
+static SDR_NOINLINE bool rach_knock_timer(struct lte_ue *ue, struct rach_setup_uplink *setup,
+					struct rach_dl_state *dl, const uint8_t *msg4, size_t length)
+{
+	if (!dl->query_sent || ue->knock.answer_at == UINT16_MAX) return false;
+	const unsigned now = rach_after_msg4(setup->msg4_cycle);
+	if (!s3_softsim_udp()->watch) (void)s3_lte_up_watch(s3_softsim_udp(), now);
+	if (s3_softsim_udp()->query + 1U < session_queries()) return false;
+	if (!ue->knock.answer_at) ue->knock.answer_at = (uint16_t)(now + S3_LTE_KNOCK_ANSWER_MS);
+	if (!s3_lte_knock_due(knock_stops(ue), s3_softsim_bearer() != NULL, rach_answered(ue), 0,
+			      ue->knock.answer_at, now, rach_knock_window(ue)) || rach_knock_hole(ue, setup, dl, now)) return false;
+	ue->knock.answer_at = UINT16_MAX;
+	struct esp_sdr_ul_grant grant;
+	unsigned seed;
+	const int sr = rach_sr(ue, setup, msg4, length, false);
+	(void)rach_knock_stop(ue, setup, dl, knock_by_timer, sr >= 0 ? (unsigned)sr + 2U : now + 2U, &grant, &seed);
+	if (ue->knock.stop[knock_slot(ue)].live) ue->knock.answer_at = (uint16_t)(now + S3_LTE_KNOCK_ANSWER_MS);
 	return true;
 }
 
@@ -592,7 +636,7 @@ static SDR_NOINLINE bool rach_abort_check(struct lte_ue *ue, struct rach_setup_u
 	if (now < d + abort_after_ms) return false;
 	if (ue->attempt.alive >= d || setup->last_grant >= d || setup->last_tx >= d) return false;
 	ue->attempt.checked = (uint16_t)d;
-	const int sr = rach_sr(ue, setup, msg4, length);
+	const int sr = rach_sr(ue, setup, msg4, length, false);
 	struct esp_sdr_ul_grant grant;
 	unsigned seed;
 	const unsigned from = sr >= 0 ? (unsigned)sr + 2U : now + 2U;
@@ -677,6 +721,19 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		 * 5-copy train). */
 		const bool on = rach_session_on(ue);
 		bool quiet = false;	/* A pinned look or a look of the window */
+#if CONFIG_IDF_TARGET_ESP32S31
+		/* The first 51-byte DL block in the lab appeared 7 or 15 ms
+		 * after Msg5 and repeated 8 ms later. sn_done_tx is the grant
+		 * subframe, four before the PUSCH. Resume the normal scan after
+		 * these early opportunities, or as soon as a payload arrives. */
+		if (!on && !retry && !dl->rrc_count && !dl->rx.pdus && setup->sn_done_tx) {
+			const unsigned first = setup->sn_done_tx + 4U + 7U;
+			if (delta <= first + 24U) {
+				delta = delta <= first ? first : first + ROUND_UP(delta - first, 8U);
+				quiet = true;
+			}
+		}
+#endif
 		if (ue->raster.left) delta = (delta + 9U) / 10U * 10U;	/* Msg4's subframe */
 		else if (retry >= delta) delta = retry;
 		else if (rach_pinned(delta)) delta = (unsigned)pin.base + pin_ms[--pin.left], quiet = true;
@@ -775,7 +832,11 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			session.copy_at = (uint16_t)delta;
 			esp_sdr_dl_crnti_set_skip(rach_dl_copy);
 		}
+#if CONFIG_IDF_TARGET_ESP32S31
+		const bool exact = !esp_sdr_dl_crnti_get_fast();
+#else
 		const bool exact = quiet && !esp_sdr_dl_crnti_get_fast();
+#endif
 		if (exact) esp_sdr_dl_crnti_set_fast(ESP_SDR_DL_CRNTI_EXACT);
 		int len = esp_sdr_dl_crnti_from_capture(burst.words, (int)burst.count, start, sf,
 							setup->rar->temp_crnti, dl->tb, sizeof(dl->tb), &info);
@@ -884,7 +945,8 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 	/* An ACKed block is done: a new grant whose NDI matches it carries the STATUS (the eNodeB toggles NDI). */
 	s3_lte_srb1_drop_acked(tx);
 	for (unsigned attempt = 0; attempt < 2U; attempt++) {
-		int sr = rach_sr(ue, setup, msg4, length);
+		int sr = rach_sr(ue, setup, msg4, length, false);
+		ev->sr = (int16_t)sr;
 		if (sr < 0) break;
 		asked = true;
 		struct esp_sdr_ul_grant grant;
@@ -930,15 +992,35 @@ static void rach_dl_send(struct lte_ue *ue, struct rach_setup_uplink *setup,
 	const bool own = ev != &session.ev;	/* not a later packet of the session */
 	/* SRB1 before the bearer: a loop that left bytes without PHICH ACK gets another SR round. */
 	const bool retry = ue->raster.left || (!s3_softsim_bearer() && setup->tx.lcid <= 2);
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The first SR and Msg5 succeeded on the original transmit clock.
+	 * A ring restart can move the receive CP estimate by several us.
+	 * Keep early reply SR/PUSCH timing on the known transmit epoch.
+	 * Restore DL tracking before listening again. */
+	const uint64_t receive_anchor = setup->msg4_cycle;
+	const bool use_msg5 = retry && msg5_timing.msg5_anchor && setup->rar->temp_crnti == msg5_timing.rnti &&
+		rach_after_msg4(receive_anchor) < setup->sn_done_tx + 500U && !ue->knock.trying;
+	if (use_msg5) setup->msg4_cycle = msg5_timing.msg5_anchor;
+#endif
 	/* A repeated send gives up after two SRs without a seed (~110 ms deaf, not 220). */
 	const unsigned srs = retry && ev->sends > 1 ? 2U : dl_reply_srs;
 	unsigned rounds = 0, idle = 0;
 	for (unsigned attempt = 0; attempt < srs + rounds; attempt++) {
-		int sr = rach_sr(ue, setup, msg4, length);
-		if (sr < 0) break;
+		int sr = rach_sr(ue, setup, msg4, length, retry);
+		/* Keep sr= and seed= from the same send. */
+		if (ev->seed < 0) ev->sr = (int16_t)sr;
+		if (sr < 0) {
+#if CONFIG_IDF_TARGET_ESP32S31
+			msg3_real_stage_cancel();
+#endif
+			break;
+		}
 		struct esp_sdr_ul_grant grant;
 		unsigned seed;
-		if (!rach_find_sr_seed(ue, setup, (unsigned)sr, &grant, &seed)) {
+		if (!rach_find_setup_seed(ue, setup, (unsigned)sr + 2U, (unsigned)sr + 42U, &grant, &seed)) {
+#if CONFIG_IDF_TARGET_ESP32S31
+			msg3_real_stage_cancel();
+#endif
 			const int knocked = rach_knock_miss(ue, setup, dl, &grant, &seed);
 			if (knocked < 0) break;
 			if (knocked == 0) continue;
@@ -955,7 +1037,10 @@ static void rach_dl_send(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		idle = setup->tx.acknowledged > acked ? 0 : idle + 1;
 		if (!rach_retry_due(setup->stop_dry, ++rounds, idle, setup->tx.acknowledged, setup->tx.length)) break;
 	}
-	setup->stop_dry = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+	if (use_msg5 && !ue->knock.trying && setup->rar->temp_crnti == msg5_timing.rnti)
+		setup->msg4_cycle = receive_anchor;
+#endif
 	if (retry) ue->attempt.retry_at = (uint16_t)(rach_after_msg4(setup->msg4_cycle) + setup_retry_listen_ms);
 	ev->sent = (uint16_t)setup->tx.submitted;
 	ev->acked = (uint16_t)setup->tx.acknowledged;
@@ -1119,6 +1204,11 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 	memset(&pin, 0, sizeof(pin));
 	hold_sr.other = 0;
 	hold_sr.last_sent = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+	msg5_timing.msg5_anchor = setup->msg4_cycle;
+	msg5_timing.rnti = setup->rar->temp_crnti;
+#endif
+	dl->run_count = 1;
 	/* The first TA deadline, latched before the replies' PDUs move sn_done_tx. */
 	const unsigned done = setup->sn_done_tx + 4U;	/* its PUSCH */
 	setup->ta = done > 4U ? ta_start(done, done + 4U + S3_LTE_TA_TIMER) : (struct s3_lte_ta){0};

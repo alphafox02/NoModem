@@ -98,6 +98,12 @@ enum { setup_nar_dci, setup_nar_guessed, setup_nar_guessed_bearer };
 static bool setup_nar_feedback(struct s3_lte_srb1_tx *tx, unsigned process, int ack, unsigned guess)
 {
 	struct s3_lte_srb1_tb *block = &tx->harq[process];
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The S31 sends every block as a guessed copy at maxHARQ-Tx (its DCI decode is too slow for the first three):
+	 * withholding credit there would re-offer the first segment of an SRB1 SDU forever. Credit the ACK and let an
+	 * RLC STATUS repair the rare false one. */
+	if (guess == setup_nar_guessed_bearer) guess = setup_nar_guessed;
+#endif
 	/* On SRB1 after the bearer, a guessed copy with base 0 is owed too (NAR-only SRB1 PDUs are often NACKed). */
 	if (ack == 1 && guess && !block->control && !block->acknowledged && block->bytes &&
 	    (tx->lcid > 2 ? block->transmissions >= S3_LTE_SRB1_MAX_HARQ_TX : guess == setup_nar_guessed_bearer)) {

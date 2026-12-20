@@ -46,6 +46,22 @@ uint32_t *esp_sdr_rx_burst_words(void);
 int esp_sdr_rx_capture_at(enum esp_sdr_rate rate, size_t count, struct esp_sdr_rx_burst *burst,
 			  uint64_t at_cycle, uint32_t max_wait_us, uint64_t *t0_out);
 
+/** A scratch capture bank separate from the default burst bank, or NULL/0 where the back-end has none. The
+ * ESP32-S31 shares one SRAM window between receive and the staged uplink, so a grant captured into the default
+ * bank would overwrite a staged frame; this hands back the dedicated 15360-word .bss bank instead, free except
+ * during a full-subframe span capture. @p words (may be NULL): its length. */
+uint32_t *esp_sdr_rx_capture_scratch(size_t *words);
+
+/** Changes whenever the receiver itself writes into the capture scratch (the S31 uses its top for a receive-ring
+ * calibration). Data parked in the scratch is intact only while this value is unchanged. */
+uint32_t esp_sdr_rx_capture_scratch_epoch(void);
+
+/** Like esp_sdr_rx_capture_at(), but copy the samples into @p dst (which must hold @p count words) when it is
+ * non-NULL; NULL captures into the default bank. @p burst->words reports where the samples landed. */
+int esp_sdr_rx_capture_into_at(enum esp_sdr_rate rate, size_t count, uint32_t *dst,
+			       struct esp_sdr_rx_burst *burst, uint64_t at_cycle, uint32_t max_wait_us,
+			       uint64_t *t0_out);
+
 /** Banks a span capture visits, and the most samples it takes (three bank visits of 15360). */
 #define ESP_SDR_RX_SPAN_BANKS 3U
 #define ESP_SDR_RX_SPAN_MAX 46080U

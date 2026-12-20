@@ -24,6 +24,10 @@
 
 /* The capture bank and span bank 1, out of the heap (they also hold the dump engine's shots). */
 SOC_RESERVE_MEMORY_REGION(S31_BANK0_ADDR, S31_RESERVED_END, sdr_banks);
+/* During a capture or a playback the dump engine owns the whole 128 KB window: it writes samples there and the CPU
+ * reads zeros. The 368 bytes between our banks and the ROM's data would otherwise become a small heap region, where a
+ * task control block or a queue could land and be overwritten mid-shot. Keep it out of the heap. */
+SOC_RESERVE_MEMORY_REGION(S31_RESERVED_END, S31_ROM_DATA_START, sdr_window_tail);
 
 uint32_t s31_bank2[S31_BANK_WORDS] __attribute__((aligned(16)));
 
@@ -53,7 +57,7 @@ static int gain_index = ESP_SDR_RX_GAIN_AUTO;
 
 /* Dump-engine shot */
 
-static sdr_irq_state_t shot_enter(void)
+sdr_irq_state_t s31_window_enter(void)
 {
 	sdr_irq_state_t irq = sdr_irq_mask();
 
@@ -61,7 +65,7 @@ static sdr_irq_state_t shot_enter(void)
 	return irq;
 }
 
-static void shot_exit(sdr_irq_state_t irq)
+void s31_window_exit(sdr_irq_state_t irq)
 {
 	esp_ipc_isr_release_other_cpu();
 	sdr_irq_restore(irq);
@@ -69,7 +73,7 @@ static void shot_exit(sdr_irq_state_t irq)
 
 void s31_dump_shot(unsigned int count)
 {
-	sdr_irq_state_t irq = shot_enter();
+	sdr_irq_state_t irq = s31_window_enter();
 	uint32_t c = REG_READ(S31_DUMP_CTRL);
 
 	REG_WRITE(S31_DUMP_OWNER, S31_DUMP_OWNER_WINDOW);
@@ -82,7 +86,7 @@ void s31_dump_shot(unsigned int count)
 	}
 	REG_WRITE(S31_DUMP_CTRL, c);
 	REG_WRITE(S31_DUMP_OWNER, 0);
-	shot_exit(irq);
+	s31_window_exit(irq);
 }
 
 /* Receive gain */
@@ -289,9 +293,9 @@ int s31_radio_up(void)
 	sdr_sleep_ms(300);
 	rftest_open_clk();
 	/* One capture through the test library sets the lane select: modem_diag then carries the dump word. */
-	sdr_irq_state_t irq = shot_enter();
+	sdr_irq_state_t irq = s31_window_enter();
 	adctrig(1023, 0, 0, 1, 0, 0, 0, 0, 0, 0);
-	shot_exit(irq);
+	s31_window_exit(irq);
 	return 0;
 }
 
@@ -329,6 +333,13 @@ int esp_sdr_set_freq(uint32_t mhz)
 uint32_t esp_sdr_get_freq(void)
 {
 	return freq_mhz;
+}
+
+/* Reprogram the LO to the current frequency; the caller must already hold s31_lock. The transmit front end's Wi-Fi
+ * tone warm-up reprograms the PLL onto a Wi-Fi channel, so the TX path reapplies the real carrier through this. */
+int s31_tune_locked(void)
+{
+	return esp_sdr_ready ? tune() : 0;
 }
 
 int esp_sdr_set_freq_corr_ppb(int32_t ppb)

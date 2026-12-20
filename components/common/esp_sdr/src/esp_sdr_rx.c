@@ -6,6 +6,7 @@
  */
 
 #include <errno.h>
+#include <string.h>
 
 /* Upstream helpers, used unmodified. */
 #include "rx_bandwidth.h"
@@ -278,6 +279,31 @@ int esp_sdr_rx_capture_at(enum esp_sdr_rate rate, size_t count, struct esp_sdr_r
 uint32_t *esp_sdr_rx_burst_words(void)
 {
 	return (uint32_t *)BURST_WORDS;
+}
+
+/* The S3 has no spare bank the size of a capture: it keeps its own save/restore around the shared bank. */
+uint32_t *esp_sdr_rx_capture_scratch(size_t *words)
+{
+	if (words != NULL) *words = 0U;
+	return NULL;
+}
+
+uint32_t esp_sdr_rx_capture_scratch_epoch(void)
+{
+	return 0U;
+}
+
+int esp_sdr_rx_capture_into_at(enum esp_sdr_rate rate, size_t count, uint32_t *dst,
+			       struct esp_sdr_rx_burst *burst, uint64_t at_cycle, uint32_t max_wait_us,
+			       uint64_t *t0_out)
+{
+	int ret = esp_sdr_rx_capture_at(rate, count, burst, at_cycle, max_wait_us, t0_out);
+
+	if (ret == 0 && dst != NULL && dst != burst->words) {
+		memcpy(dst, burst->words, count * sizeof(*dst));
+		burst->words = dst;
+	}
+	return ret;
 }
 
 /* TX baseband low-pass codes, inferred from the vendor PHY: 0x67 regs 0x0c/0x0d and 0x0e/0x0f. */

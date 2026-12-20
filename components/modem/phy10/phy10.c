@@ -87,8 +87,13 @@ bool rach_capture_ul_at(uint64_t msg4_cycle, unsigned delta, bool short_capture,
 
 	struct esp_sdr_rx_burst burst;
 	uint64_t observed;
-	int ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, words, &burst,
-					at, 10000, &observed);
+	/* Capture the grant into the back-end's scratch bank when it has one (the S31, sharing one SRAM window
+	 * between receive and the staged uplink), so a staged Msg3 in the TX banks survives the capture. */
+	size_t scratch_words;
+	uint32_t *scratch = esp_sdr_rx_capture_scratch(&scratch_words);
+	uint32_t *dst = (scratch != NULL && scratch_words >= words) ? scratch : NULL;
+	int ret = esp_sdr_rx_capture_into_at(ESP_SDR_RATE_16MSPS, words, dst, &burst,
+					     at, 10000, &observed);
 	if (ret != 0 || burst.count != words) return false;
 
 	*capture = (struct ul_grant_capture){

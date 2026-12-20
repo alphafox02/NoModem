@@ -76,7 +76,9 @@ static int diag_signal(unsigned int line)
 static uint16_t *ring;
 static parlio_rx_unit_handle_t unit;
 static parlio_rx_delimiter_handle_t delimiter;
+static uint32_t scratch_epoch; /* ring_matches writes into the capture scratch */
 static enum esp_sdr_rate ring_rate = (enum esp_sdr_rate)-1;
+static enum esp_sdr_rate calibrated_rate = (enum esp_sdr_rate)-1;
 static uint32_t cyc_per_sample;
 static volatile uint32_t *eof_reg;
 
@@ -262,12 +264,14 @@ static int rate_ready(enum esp_sdr_rate rate)
 	return rate == ring_rate ? 0 : s31_ring_start(rate);
 }
 
-int esp_sdr_rx_capture_at(enum esp_sdr_rate rate, size_t count, struct esp_sdr_rx_burst *burst,
-			  uint64_t at_cycle, uint32_t max_wait_us, uint64_t *t0_out)
+int esp_sdr_rx_capture_into_at(enum esp_sdr_rate rate, size_t count, uint32_t *dst,
+			       struct esp_sdr_rx_burst *burst, uint64_t at_cycle, uint32_t max_wait_us,
+			       uint64_t *t0_out)
 {
 	int core, ret;
 	uint64_t first;
 	const uint64_t now = sdr_cycles64();
+	uint32_t *into = dst != NULL ? dst : S31_BANK0;
 
 	if (esp_sdr_rx_rate_hz(rate) == 0U || count < ESP_SDR_SAMPLES_MIN || count > ESP_SDR_SAMPLES_MAX) {
 		return -EINVAL;
@@ -282,9 +286,9 @@ int esp_sdr_rx_capture_at(enum esp_sdr_rate rate, size_t count, struct esp_sdr_r
 	if (ret == 0) ret = timing_ready(&core);
 	if (ret != 0) goto out;
 	first = first_index(core, at_cycle);
-	ret = chase(core, first, (uint32_t)count, S31_BANK0);
+	ret = chase(core, first, (uint32_t)count, into);
 	if (ret == 0) {
-		burst->words = S31_BANK0;
+		burst->words = into;
 		burst->count = count;
 		if (t0_out != NULL) *t0_out = t0_of(core, first);
 	}
@@ -293,9 +297,28 @@ out:
 	return ret;
 }
 
+int esp_sdr_rx_capture_at(enum esp_sdr_rate rate, size_t count, struct esp_sdr_rx_burst *burst,
+			  uint64_t at_cycle, uint32_t max_wait_us, uint64_t *t0_out)
+{
+	return esp_sdr_rx_capture_into_at(rate, count, NULL, burst, at_cycle, max_wait_us, t0_out);
+}
+
 uint32_t *esp_sdr_rx_burst_words(void)
 {
 	return S31_BANK0;
+}
+
+/* The third span bank (s31_bank2, .bss) doubles as the grant-capture scratch: a grant captured here leaves the
+ * staged uplink in the TX window untouched. Free whenever no full-subframe span capture is in flight. */
+uint32_t *esp_sdr_rx_capture_scratch(size_t *words)
+{
+	if (words != NULL) *words = S31_BANK_WORDS;
+	return S31_BANK2;
+}
+
+uint32_t esp_sdr_rx_capture_scratch_epoch(void)
+{
+	return scratch_epoch;
 }
 
 int esp_sdr_rx_capture_span_at(enum esp_sdr_rate rate, size_t count, uint64_t at_cycle,
@@ -372,42 +395,48 @@ static unsigned int stride(enum esp_sdr_rate rate)
 }
 
 /* A shot of the live signal, then the window of the ring that holds it (taken three nodes later, when the DMA
- * has surely written it): the ring must contain the shot at the stride, bit for bit. Returns the matching samples
- * (of (DUMP_N - stride) / stride), 0 when out of memory. */
+ * has surely written it). Check every decimation phase for a full bit-exact match. A prefix table keeps the
+ * search linear even when many consecutive samples have the same value. */
 static unsigned int ring_matches(enum esp_sdr_rate rate)
 {
 	const unsigned int step = stride(rate), cmp = (DUMP_N - step) / step;
 	const uint32_t node_us = NODE_SAMPLES * 1000000U / esp_sdr_rx_rate_hz(rate);
-	uint32_t *shot = malloc(DUMP_N * sizeof(*shot));
-	uint16_t *window = malloc(CAL_WINDOW * sizeof(*window));
-	unsigned int best = 0, best_k = 0, best_p = 0, exact = 0;
+	/* No heap here: once LTE has claimed its workspace the DRAM heap is too thin for a 16 KB scratch.
+	 * The dump engine leaves the reference shot in S31_BANK0, and the
+	 * ring snapshot goes in the top of the grant-capture scratch bank, which holds no span capture during
+	 * calibration (the top CAL_WINDOW/2 words, clear of the grant region at the bank's base). */
+	const uint32_t *shot = S31_BANK0;
+	uint16_t *window = (uint16_t *)(S31_BANK2 + (S31_BANK_WORDS - CAL_WINDOW / 2U));
+	uint16_t reference[DUMP_N / 2U];
+	uint16_t prefix[DUMP_N / 2U];
+	unsigned int best = 0;
 	uint32_t end;
 
-	if (shot == NULL || window == NULL) goto out;
+	scratch_epoch++;
 	s31_dump_shot(DUMP_N);
 	sdr_sleep_us(3U * node_us);
 	end = eof_end_sample();
 	for (unsigned int j = 0; j < CAL_WINDOW; j++) {
 		window[j] = ring[(end + RING_SAMPLES - CAL_WINDOW + j) % RING_SAMPLES];
 	}
-	memcpy(shot, S31_BANK0, DUMP_N * sizeof(*shot));
-	for (unsigned int p = 0; p < step && best < 32U; p++) {
-		for (unsigned int k = 0; k + cmp <= CAL_WINDOW && best < 32U; k++) {
-			unsigned int m = 0;
-
-			for (unsigned int j = 0; j < 32U; j++) m += window[k + j] == dump_ring_word(shot[p + step * j]);
-			if (m > best) {
-				best = m;
-				best_k = k;
-				best_p = p;
-			}
+	for (unsigned int p = 0; p < step; p++) {
+		for (unsigned int j = 0; j < cmp; j++) {
+			reference[j] = dump_ring_word(shot[p + step * j]);
+		}
+		prefix[0] = 0;
+		for (unsigned int j = 1, n = 0; j < cmp; j++) {
+			while (n != 0U && reference[j] != reference[n]) n = prefix[n - 1];
+			if (reference[j] == reference[n]) n++;
+			prefix[j] = (uint16_t)n;
+		}
+		for (unsigned int j = 0, n = 0; j < CAL_WINDOW; j++) {
+			while (n != 0U && window[j] != reference[n]) n = prefix[n - 1];
+			if (window[j] == reference[n]) n++;
+			if (n == cmp) return cmp;
+			if (n > best) best = n;
 		}
 	}
-	for (unsigned int j = 0; j < cmp; j++) exact += window[best_k + j] == dump_ring_word(shot[best_p + step * j]);
-out:
-	free(shot);
-	free(window);
-	return exact;
+	return best;
 }
 
 void s31_ring_stop(void)
@@ -424,7 +453,7 @@ void s31_ring_stop(void)
 	memset(timing, 0, sizeof(timing));
 }
 
-int s31_ring_start(enum esp_sdr_rate rate)
+static int ring_start(enum esp_sdr_rate rate, bool warm)
 {
 	const uint32_t hz = esp_sdr_rx_rate_hz(rate);
 	const unsigned int cmp = (DUMP_N - stride(rate)) / stride(rate);
@@ -492,7 +521,17 @@ int s31_ring_start(enum esp_sdr_rate rate)
 		    parlio_rx_soft_delimiter_start_stop(unit, delimiter, true) != ESP_OK) {
 			break;
 		}
-		sdr_sleep_ms(5);
+		if (warm) {
+			/* The lane mapping passed its full check at this rate. Verify that DMA advances and take a new
+			 * sample timestamp, since the restarted ring has a new relationship to the cycle counter. */
+			sdr_sleep_us(2U * NODE_SAMPLES * 1000000U / hz);
+			ret = timing_take();
+			if (ret == 0) ring_rate = rate;
+			else s31_ring_stop();
+			return ret;
+		}
+		/* Fill past ring_matches' CAL_WINDOW before comparing a reference shot. */
+		sdr_sleep_ms(1);
 		eof_reg = find_eof_reg();
 		exact = eof_reg != NULL ? ring_matches(rate) : 0U;
 	}
@@ -503,8 +542,20 @@ int s31_ring_start(enum esp_sdr_rate rate)
 		return -EIO;
 	}
 	ring_rate = rate;
+	calibrated_rate = rate;
 	memset(timing, 0, sizeof(timing));
 	SDR_LOGI("receive ring at %lu MS/s: %u/%u bit-exact after %d start(s)", (unsigned long)(hz / 1000000U),
 		 exact, cmp, starts);
 	return 0;
+}
+
+int s31_ring_start(enum esp_sdr_rate rate)
+{
+	calibrated_rate = (enum esp_sdr_rate)-1;
+	return ring_start(rate, false);
+}
+
+int s31_ring_restart(enum esp_sdr_rate rate)
+{
+	return rate == calibrated_rate ? ring_start(rate, true) : s31_ring_start(rate);
 }

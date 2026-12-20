@@ -29,7 +29,10 @@
 #define S31_DUMP_CTRL_TRIG    BIT(19)
 #define S31_DUMP_CTRL_ENABLE  BIT(31)
 /* HP_SYSTEM_TCM_DATA_DUMP_CTRL: hands the top 128 KB of SRAM (0x2F060000-0x2F07FFFF) to the engine while set; the
- * CPU reads zeros there meanwhile, so a shot runs with interrupts off and the other core stalled. */
+ * CPU reads zeros there and its writes are lost. The ROM's data (from S31_ROM_DATA_START) is in that window: the
+ * Wi-Fi blob's OS-function table and interrupt spinlock, the ROM libc's lock hooks. So the owner is set only
+ * between s31_window_enter() and s31_window_exit(), and nothing between them may call into the PHY, Wi-Fi, libc
+ * or the RTOS. */
 #define S31_DUMP_OWNER        0x20586114U
 #define S31_DUMP_OWNER_WINDOW 0xff000000U
 #define S31_DUMP_SRAM         0x2f060000U
@@ -64,6 +67,8 @@
 #define S31_BANK0_ADDR        0x2f060000U /* 64 KB: 16380 burst words */
 #define S31_BANK1_ADDR        0x2f070000U /* 60 KB: S31_BANK_WORDS, up to the ROM's data at 0x2f07f170 */
 #define S31_RESERVED_END      0x2f07f000U
+/* The ROM's data starts here, inside the dump window; the engine owns the window up to 0x2f07ffff. */
+#define S31_ROM_DATA_START    0x2f07f170U
 
 extern uint32_t s31_bank2[S31_BANK_WORDS];
 #define S31_BANK0 ((uint32_t *)S31_BANK0_ADDR)
@@ -80,12 +85,23 @@ int s31_set_width(unsigned int mhz);
 /* Re-apply the receive gain after the PHY may have reset it; lock held. */
 void s31_gain_apply(void);
 
+/* Mask interrupts and stall the other core, so no code runs that could touch the ROM data in the dump window while
+ * the engine owns it; s31_window_exit() undoes it. Keep the section short: the other core is held in an
+ * interrupt for its whole length. */
+sdr_irq_state_t s31_window_enter(void);
+void s31_window_exit(sdr_irq_state_t irq);
+
 /* One dump-engine shot of count (<= 1023) samples into S31_BANK0, the other core stalled; lock held. */
 void s31_dump_shot(unsigned int count);
 
 /* The receive ring (esp_sdr_s31_rx.c): run it at rate (16 or 40 MS/s), calibrated; lock held. 0 or -errno. */
 int s31_ring_start(enum esp_sdr_rate rate);
+/* After TX, re-arm a previously calibrated rate and timestamp the new DMA stream; lock held. */
+int s31_ring_restart(enum esp_sdr_rate rate);
 void s31_ring_stop(void);
 /* After a retune: forget the per-core timing (the ring itself keeps running). */
+
+/* Reprogram the LO to the current frequency (esp_sdr_s31.c); the caller must hold s31_lock. */
+int s31_tune_locked(void);
 
 #endif /* ESP_SDR_S31_PRIV_H_ */

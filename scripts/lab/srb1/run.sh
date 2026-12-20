@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+exe=$(mktemp)
+trap 'rm -f "$exe"' EXIT
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -Icomponents/lte_ue \
+  scripts/lab/srb1/multi_sdu.c components/lte_ue/s3_lte_dl.c -o "$exe"
+"$exe"

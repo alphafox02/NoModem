@@ -176,7 +176,7 @@ static int srb1_control(const struct s3_lte_srb1_tx *tx, const struct s3_lte_srb
 		return 0;
 	}
 	if (n == 0 || n > sizeof(tx->control)) return -EINVAL;
-	int at = mac_single(tx_lcid(tx), block->buffer_status, n, out, block_size);
+	int at = mac_single(tx->control_lcid ? tx->control_lcid : tx_lcid(tx), block->buffer_status, n, out, block_size);
 	if (at < 0) return at;
 	memcpy(out + at, tx->control, n);
 	return 0;
@@ -770,9 +770,15 @@ int s3_lte_srb1_delivered(struct s3_lte_srb1_tx *tx)
 
 int s3_lte_srb1_control(struct s3_lte_srb1_tx *tx, const uint8_t *pdu, size_t size)
 {
-	if (!tx || !pdu || size == 0 || size > sizeof(tx->control) || (pdu[0] & 0x80U)) return -EINVAL;
+	return s3_lte_srb1_control_on(tx, 0, pdu, size);
+}
+
+int s3_lte_srb1_control_on(struct s3_lte_srb1_tx *tx, unsigned lcid, const uint8_t *pdu, size_t size)
+{
+	if (!tx || !pdu || size == 0 || size > sizeof(tx->control) || (pdu[0] & 0x80U) || lcid > 10) return -EINVAL;
 	memcpy(tx->control, pdu, size);
 	tx->control_size = (uint8_t)size;
+	tx->control_lcid = (uint8_t)lcid;
 	tx->control_pending = true;
 	tx->control_last = tx->tail_again = false;
 	return 0;

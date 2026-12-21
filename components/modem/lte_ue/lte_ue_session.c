@@ -460,7 +460,7 @@ static bool rach_dl_status_due(struct lte_ue *ue, const struct rach_dl_state *dl
 {
 	if (dl->status_count >= rach_status_slots() && !rach_status_spare(drb)) return false;
 	const bool drb_due = s3_softsim_udp_status_due(delta);
-	if (drb ? !drb_due : !dl->rx.rlc.status_needed && !dl->rx.rlc.held) return false;
+	if (drb ? !drb_due : !dl->rx.rlc.status_needed && !dl->rx.rlc.held && !dl->rx.srb2.status_needed) return false;
 	if (!drb && dl->rx.rlc.held &&
 	    delta < dl->gap_since + (unsigned)dl_t_reordering_ms) {
 		return false;
@@ -914,7 +914,7 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			pin.lone = true;
 			rach_status_send(ue, setup, dl, msg4, length, true);
 			pin.lone = false;
-		} else if ((r.kind & S3_LTE_SRB1_RX_DATA) && !hold &&
+		} else if ((r.kind & (S3_LTE_SRB1_RX_DATA | S3_LTE_SRB1_RX_SRB2)) && !hold &&
 			   rach_dl_status_due(ue, dl, delta, false)) {
 			rach_status_send(ue, setup, dl, msg4, length, false);
 		} else if (len > 0 && !dl->aim_left && !rach_quiet(delta) && rach_dl_status_due(ue, dl, delta, true)) {
@@ -943,9 +943,13 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 	uint8_t bsr;
 	const unsigned owed = s3_lte_srb1_pending(tx, &bsr) - (tx->control_pending ? tx->control_size : 0U);
 	const size_t cap = owed ? dl_drb_status_bsr_bytes : dl_drb_status_bytes;
-	int n = drb ? s3_softsim_udp_status(pdu, cap) : s3_lte_rlc_am_status(&dl->rx.rlc, pdu, sizeof(pdu));
+	/* SRB1's STATUS first; with none owed, SRB2's (the eNodeB drops a UE whose SRB2 PDU reaches max reTx). */
+	const bool srb2 = !drb && !dl->rx.rlc.status_needed && !dl->rx.rlc.held && dl->rx.srb2.status_needed;
+	int n = drb ? s3_softsim_udp_status(pdu, cap) :
+		srb2 ? s3_lte_rlc_am_sink_status(&dl->rx.srb2, pdu, sizeof(pdu)) :
+		       s3_lte_rlc_am_status(&dl->rx.rlc, pdu, sizeof(pdu));
 	if (n <= 0 || s3_lte_rlc_status_parse(pdu, (size_t)n, &status) != 0 ||
-	    s3_lte_srb1_control(tx, pdu, (size_t)n) != 0) {
+	    s3_lte_srb1_control_on(tx, srb2 ? S3_LTE_LCID_SRB2 : 0U, pdu, (size_t)n) != 0) {
 		return;
 	}
 	/* An ACKed block is done: a new grant whose NDI matches it carries the STATUS (the eNodeB toggles NDI). */
@@ -974,6 +978,7 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 	if (drb) rach_query_done(setup, dl, tx);	/* as rach_dl_resend */
 	if (!tx->control_pending && sent >= 0) {
 		if (drb) s3_softsim_udp_status_sent(pdu, (size_t)n, (unsigned)sent);
+		else if (srb2) dl->rx.srb2.status_needed = false;
 		else dl->rx.rlc.status_needed = false;
 		if (drb) rach_dl_aim(dl, sent, dl_aim_status);
 		if (drb && status.nacks) rach_pin(setup);

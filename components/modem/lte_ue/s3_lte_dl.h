@@ -121,6 +121,23 @@ int s3_lte_rlc_status_encode(const struct s3_lte_rlc_status *status, uint8_t *ou
  * Does not clear status_needed: do that once it is on the air. */
 int s3_lte_rlc_am_status(const struct s3_lte_rlc_am_rx *rx, uint8_t *out, size_t capacity);
 
+/* RLC AM receiver that keeps no data: it tracks which SNs arrived whole, so a STATUS PDU can ACK them.
+ * For a bearer whose messages the UE does not act on (SRB2's DLInformationTransfer). */
+struct s3_lte_rlc_am_sink {
+	uint16_t vr_r;		/* Next in-sequence SN. */
+	uint16_t seg_so;	/* Bytes of SN VR(R)'s data field seen in segments so far. */
+	uint8_t vr_h;		/* Highest received SN + 1, as an offset from VR(R). */
+	bool status_needed;	/* A poll arrived; send a STATUS PDU. */
+	uint32_t held;		/* Bit k: SN VR(R) + k arrived whole. */
+};
+
+/* Account one AMD PDU or segment, as s3_lte_rlc_am_rx_pdu() would. Returns 1 when VR(R) moved, 0 if not, or
+ * -EBADMSG. */
+int s3_lte_rlc_am_sink_pdu(struct s3_lte_rlc_am_sink *rx, const uint8_t *pdu, size_t size);
+
+/* STATUS PDU for the sink, as s3_lte_rlc_am_status(). */
+int s3_lte_rlc_am_sink_status(const struct s3_lte_rlc_am_sink *rx, uint8_t *out, size_t capacity);
+
 /* RRC DL-DCCH */
 
 /* DL-DCCH-MessageType c1 alternatives (TS 36.331, pycrate order). */
@@ -261,6 +278,7 @@ enum { S3_LTE_SRB1_PDU_QUEUE_BYTES = 640 };
  * start. */
 struct s3_lte_srb1_rx {
 	struct s3_lte_rlc_am_rx rlc;
+	struct s3_lte_rlc_am_sink srb2;	/* SRB2: ACKed, not read */
 	uint8_t pdus;		/* PDCP PDUs queued */
 	uint16_t queue_used;
 	uint8_t queue[S3_LTE_SRB1_PDU_QUEUE_BYTES];	/* [length:2][PDU] records */
@@ -276,6 +294,7 @@ enum s3_lte_srb1_rx_kind {	/* Bits: one MAC PDU may hold both. */
 	S3_LTE_SRB1_RX_NONE = 0,	/* No SRB1 SDU in the MAC PDU. */
 	S3_LTE_SRB1_RX_DATA = 1,	/* AMD PDU. */
 	S3_LTE_SRB1_RX_STATUS = 2,	/* Valid STATUS PDU for our uplink. */
+	S3_LTE_SRB1_RX_SRB2 = 4,	/* SRB2 AMD PDU (accounted in rx->srb2, its content dropped). */
 };
 
 /* What one MAC PDU did, for logs. Never holds message content. */
@@ -286,7 +305,8 @@ struct s3_lte_srb1_rx_result {
 	int8_t ta;		/* Timing advance command, -1 if absent. */
 };
 
-/* Demux one DL-SCH MAC PDU and run all its SRB1 SDUs through RLC; PDCP PDUs are queued in rx.
+/* Demux one DL-SCH MAC PDU and run all its SRB1 SDUs through RLC; PDCP PDUs are queued in rx. SRB2 AMD PDUs are only
+ * accounted in rx->srb2 for the STATUS.
  * Returns the SDU count or -errno for a bad MAC PDU; other errors only in result. */
 int s3_lte_srb1_rx_mac(struct s3_lte_srb1_rx *rx, const uint8_t *pdu, size_t size,
 		       struct s3_lte_srb1_rx_result *result);

@@ -99,9 +99,9 @@ struct s3_lte_srb1_tx {
 	/* MAC LCID: 0 means SRB1 (LCID 1); a DRB sets its own (3 and up). */
 	uint8_t lcid;
 	bool report_buffer;
-	/* RLC STATUS PDU for the downlink, sent ahead of new data once queued. */
+	/* RLC STATUS PDU for the downlink, sent ahead of new data once queued; control_lcid: its LCID, 0 lcid's. */
 	bool control_pending;
-	uint8_t control_size;
+	uint8_t control_size, control_lcid;
 	uint8_t control[S3_LTE_SRB1_CONTROL_BYTES];
 	/* Nothing to send: a padding-only block (no BSR: 0 could stop grants, more would fake data). */
 	bool pad;
@@ -250,6 +250,9 @@ int s3_lte_srb1_delivered(struct s3_lte_srb1_tx *tx);
 
 /* Send an RLC control PDU in the next new TB, in a block of its own: [BSR] + control PDU + padding. */
 int s3_lte_srb1_control(struct s3_lte_srb1_tx *tx, const uint8_t *pdu, size_t size);
+
+/* The same for another AM bearer's control PDU (SRB2's STATUS on LCID 2). */
+int s3_lte_srb1_control_on(struct s3_lte_srb1_tx *tx, unsigned lcid, const uint8_t *pdu, size_t size);
 
 /* Arm or disarm sending tx->retx's queue; arming keeps a DRB loop open until PHICH ACKs the resends. */
 void s3_lte_srb1_resend_arm(struct s3_lte_srb1_tx *tx, bool armed);

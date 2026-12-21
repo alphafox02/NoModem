@@ -313,21 +313,67 @@ int s3_lte_rlc_status_encode(const struct s3_lte_rlc_status *status, uint8_t *ou
 	return bytes;
 }
 
-int s3_lte_rlc_am_status(const struct s3_lte_rlc_am_rx *rx, uint8_t *out, size_t capacity)
+static int am_status(unsigned vr_r, unsigned vr_h, uint32_t held, uint8_t *out, size_t capacity)
 {
-	if (!rx) return -EINVAL;
 	struct s3_lte_rlc_status status = {0};
-	unsigned reported = rx->vr_h;
-	for (unsigned k = 0; k < rx->vr_h; k++) {
-		if ((rx->held >> k) & 1U) continue;
+	unsigned reported = vr_h;
+	for (unsigned k = 0; k < vr_h; k++) {
+		if ((held >> k) & 1U) continue;
 		if (status.nacks == S3_LTE_RLC_MAX_NACKS) {
 			reported = k; /* ACK_SN may stop at the first unlisted gap. */
 			break;
 		}
-		status.nack_sn[status.nacks++] = (rx->vr_r + k) % S3_LTE_RLC_SN_MOD;
+		status.nack_sn[status.nacks++] = (vr_r + k) % S3_LTE_RLC_SN_MOD;
 	}
-	status.ack_sn = (rx->vr_r + reported) % S3_LTE_RLC_SN_MOD;
+	status.ack_sn = (vr_r + reported) % S3_LTE_RLC_SN_MOD;
 	return s3_lte_rlc_status_encode(&status, out, capacity);
+}
+
+int s3_lte_rlc_am_status(const struct s3_lte_rlc_am_rx *rx, uint8_t *out, size_t capacity)
+{
+	if (!rx) return -EINVAL;
+	return am_status(rx->vr_r, rx->vr_h, rx->held, out, capacity);
+}
+
+int s3_lte_rlc_am_sink_pdu(struct s3_lte_rlc_am_sink *rx, const uint8_t *pdu, size_t size)
+{
+	struct s3_lte_rlc_amd amd;
+	if (!rx) return -EINVAL;
+	int rc = s3_lte_rlc_amd_parse(pdu, size, &amd);
+	if (rc) return rc;
+	if (amd.poll) rx->status_needed = true;
+
+	unsigned offset = (amd.sn + S3_LTE_RLC_SN_MOD - rx->vr_r) % S3_LTE_RLC_SN_MOD;
+	if (offset >= S3_LTE_RLC_RX_WINDOW || (rx->held >> offset) & 1U) return 0;
+	if (offset > 0) {
+		/* As in s3_lte_rlc_am_rx_pdu, segments of a later SN are not kept: the STATUS NACKs that SN. */
+		if (amd.segment) return 0;
+		rx->held |= 1UL << offset;
+		if (offset + 1U > rx->vr_h) rx->vr_h = (uint8_t)(offset + 1U);
+		return 0;
+	}
+	/* SN VR(R): whole, or segments in order from seg_so to the last one. */
+	if (!rx->vr_h) rx->vr_h = 1;
+	size_t end = amd.so + amd.size;
+	if (amd.so > rx->seg_so || end <= rx->seg_so) return 0;
+	if (!amd.lsf) {
+		rx->seg_so = (uint16_t)end;
+		return 0;
+	}
+	rx->seg_so = 0;
+	rx->held |= 1U;
+	while (rx->held & 1U) {
+		rx->vr_r = (rx->vr_r + 1U) % S3_LTE_RLC_SN_MOD;
+		rx->held >>= 1;
+		rx->vr_h--;
+	}
+	return 1;
+}
+
+int s3_lte_rlc_am_sink_status(const struct s3_lte_rlc_am_sink *rx, uint8_t *out, size_t capacity)
+{
+	if (!rx) return -EINVAL;
+	return am_status(rx->vr_r, rx->vr_h, rx->held, out, capacity);
 }
 
 /* RRC */
@@ -797,6 +843,12 @@ int s3_lte_srb1_rx_mac(struct s3_lte_srb1_rx *rx, const uint8_t *pdu, size_t siz
 	if (mac.ta_present) result->ta = (int8_t)mac.ta_command;
 	for (int i = 0; i < sdus; i++) {
 		const struct s3_lte_dl_sdu *sdu = &mac.sdu[i];
+		if (sdu->lcid == S3_LTE_LCID_SRB2 && s3_lte_rlc_is_data(sdu->bytes, sdu->size)) {
+			/* The eNodeB resends an un-ACKed SRB2 PDU until its max reTx, then drops the link. */
+			result->kind |= S3_LTE_SRB1_RX_SRB2;
+			(void)s3_lte_rlc_am_sink_pdu(&rx->srb2, sdu->bytes, sdu->size);
+			continue;
+		}
 		if (sdu->lcid != S3_LTE_LCID_SRB1 || sdu->size == 0) continue;
 		if (s3_lte_rlc_is_data(sdu->bytes, sdu->size)) {
 			const int rc = s3_lte_rlc_am_rx_pdu(&rx->rlc, sdu->bytes, sdu->size, srb1_deliver, rx);

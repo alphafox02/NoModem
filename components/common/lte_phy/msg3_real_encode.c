@@ -685,9 +685,14 @@ static struct lte_ul_symbol stream_symbol(unsigned symbol, int16_t *scratch)
 #endif
 
 /* The pack is PIE (59 us vs 269 per symbol in C), the transform too (33.5k vs 60k cycles per 20 MHz symbol, at most
- * 3 LSB of int16 off the C one). NULL: the C one. */
+ * 3 LSB of int16 off the C one). NULL: the C one. On the S31, without the S3's vector unit, the PIE transform
+ * runs as a C model of it, slower than the C one (129k against 79k cycles a symbol). */
 #include "pie_kernels.h"
+#if CONFIG_IDF_TARGET_ESP32S3
 static msg3_transform_kernel_fn render_transform = pie_ul_symbol_sc16;
+#else
+static msg3_transform_kernel_fn render_transform = NULL;
+#endif
 
 /* Both CPUs write disjoint DAC samples; bounds per symbol so job order does not matter. */
 static __attribute__((section(".iram1.lte_render")))

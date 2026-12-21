@@ -52,21 +52,35 @@ static const struct pie_pack_table pie_pack_table_flash = {
  * table above bakes in 131; the C path serves the S3's unaligned head/tail and the whole S31 pack. */
 #define PIE_LERP_W ((16384 + PIE_RESAMP_UP / 2) / PIE_RESAMP_UP)
 
-static inline uint32_t pie_dac_word(const int16_t *td, unsigned pos)
+/* The DAC word at phase / PIE_RESAMP_UP of a sample past s. */
+static inline uint32_t pie_dac_lerp(const int16_t *s, int phase)
 {
-  const int16_t *s = td + 2 * (pos / PIE_RESAMP_UP);
-  int phase = (int)(pos % PIE_RESAMP_UP);
   int re = s[0] * 16384 + PIE_LERP_W * (s[2] - s[0]) * phase + (1 << 19);
   int im = s[1] * 16384 + PIE_LERP_W * (s[3] - s[1]) * phase + (1 << 19);
   return ((uint32_t)(int16_t)(re >> 20) & 0x3ffU) | (((uint32_t)(int16_t)(im >> 20) & 0x3ffU) << 10);
 }
 
+static inline uint32_t pie_dac_word(const int16_t *td, unsigned pos)
+{
+  return pie_dac_lerp(td + 2 * (pos / PIE_RESAMP_UP), (int)(pos % PIE_RESAMP_UP));
+}
+
+/* Each word moves PIE_RESAMP_DOWN / PIE_RESAMP_UP of a sample: at most one sample. */
+_Static_assert(PIE_RESAMP_DOWN < PIE_RESAMP_UP, "the pack steps at most one sample per word");
+
 void pie_pack_uplink_words_flash(const int16_t *td, unsigned input, uint32_t *dst, unsigned count)
 {
 #if !PIE_VECTOR
+  /* Step the position instead of dividing it for every word: the same words, about a third of the time. */
+  const int16_t *s = td + 2 * (input / PIE_RESAMP_UP);
+  int phase = (int)(input % PIE_RESAMP_UP);
   for (unsigned j = 0; j < count; j++) {
-    *dst++ = pie_dac_word(td, input);
-    input += PIE_RESAMP_DOWN;
+    *dst++ = pie_dac_lerp(s, phase);
+    phase += (int)PIE_RESAMP_DOWN;
+    if (phase >= (int)PIE_RESAMP_UP) {
+      phase -= (int)PIE_RESAMP_UP;
+      s += 2;
+    }
   }
 #else
   const struct pie_pack_table *table = &pie_pack_table_flash;

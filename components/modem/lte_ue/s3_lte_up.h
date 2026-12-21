@@ -150,6 +150,7 @@ struct s3_lte_up {
 	uint8_t state;		/* enum s3_lte_up_state */
 	uint8_t lcid, lcg, bearer;	/* LCID, LCG for the BSR, PDCP BEARER (drb_id - 1) */
 	bool cipher;		/* 128-EEA2 with K_UPenc (AS security active, EEA2) */
+	bool answered_now;	/* the current query is answered: tx.empty_report points here */
 	uint8_t ue_ip[4], dns_ip[4];
 	uint32_t ul_count, dl_count;	/* Next PDCP COUNT each way */
 	uint16_t dns_id, sport;

@@ -193,8 +193,12 @@ static size_t retx_queued(const struct s3_lte_rlc_retx *r)
 	return n;
 }
 
-/* A new block from the queue head: the whole AMD PDU if it fits (RF = 0), else a segment; a BSR if more stays. */
-static int retx_fill(const struct s3_lte_srb1_tx *tx, struct s3_lte_srb1_tb *block, size_t size)
+static uint8_t drb_empty_bsr(const struct s3_lte_srb1_tx *tx, unsigned process, size_t left_after,
+			     size_t need, size_t size);
+
+/* A new block from the queue head: the whole AMD PDU if it fits (RF = 0), else a segment; a BSR if more stays
+ * (the last one: drb_empty_bsr). */
+static int retx_fill(const struct s3_lte_srb1_tx *tx, unsigned process, struct s3_lte_srb1_tb *block, size_t size)
 {
 	const struct s3_lte_rlc_retx *r = tx->retx;
 	const unsigned k = (r->queue[0].sn - r->first_sn) & 1023U;
@@ -213,6 +217,10 @@ static int retx_fill(const struct s3_lte_srb1_tx *tx, struct s3_lte_srb1_tb *blo
 		bsr = short_bsr(tx->logical_channel_group, total - count + segment_header);
 	}
 	if (count > rlc_pdu_max - header) count = rlc_pdu_max - header;
+	if (!bsr && !tx->control_pending) {
+		const size_t new_bytes = tx->length > tx->submitted ? tx->length - tx->submitted : 0;
+		bsr = drb_empty_bsr(tx, process, total - count + new_bytes, header + count, room);
+	}
 	block->offset = (uint16_t)(begin + so);
 	block->bytes = (uint16_t)count;
 	block->so = (uint8_t)so;
@@ -342,6 +350,20 @@ static int srb1_empty(const struct s3_lte_srb1_tx *tx, unsigned skip)
 	return -1;
 }
 
+/* srsENB books 256 bytes for each DRB PDU that comes without a BSR, so its grants never stop by themselves (and
+ * the unused ones end in an uplink RLF). Once the answer is in (*tx->empty_report), a DRB block after which nothing
+ * is owed (left_after: the new and resent bytes still to go) reports so, a short BSR of index 0, when need + the BSR
+ * fit in size. While an answer is awaited those grants carry our poll and STATUS sends without an SR. LCG 0 cannot:
+ * a buffer_status of 0 means no BSR. */
+static uint8_t drb_empty_bsr(const struct s3_lte_srb1_tx *tx, unsigned process, size_t left_after,
+			     size_t need, size_t size)
+{
+	if (tx_lcid(tx) <= 2 || !tx->logical_channel_group || !tx->empty_report || !*tx->empty_report ||
+	    need + short_bsr_size > size) return 0;
+	if (left_after || srb1_flushed(tx, process) >= 0) return 0;
+	return (uint8_t)(tx->logical_channel_group << 6);
+}
+
 static bool control_deferred(const struct s3_lte_srb1_tx *tx)
 {
 	return tx->control_pending && tx->control_last &&
@@ -396,6 +418,12 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 			block->buffer_status = short_bsr(tx->logical_channel_group,
 							 tx->length - tx->submitted + am_header);
 		}
+		if (control && !block->buffer_status) {
+			block->buffer_status = drb_empty_bsr(tx, process, (tx->length > tx->submitted ?
+								     tx->length - tx->submitted : 0) +
+								     (tx->retx ? retx_queued(tx->retx) : 0),
+							     implicit_header + tx->control_size, size);
+		}
 	} else if (srb1_flushed(tx, process) >= 0) {
 		const struct s3_lte_srb1_tb *old = &tx->harq[srb1_flushed(tx, process)];
 		*block = (struct s3_lte_srb1_tb){
@@ -405,7 +433,7 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 	} else if (tx->retx && tx->retx->armed && tx->retx->queued) {
 		/* RLC retransmission: after a control PDU, before new data (36.322 5.2.1). */
 		*block = (struct s3_lte_srb1_tb){.sequence = tx->retx->queue[0].sn, .size = size, .ndi = ndi};
-		int ret = retx_fill(tx, block, size);
+		int ret = retx_fill(tx, process, block, size);
 		if (ret) return ret;
 	} else if (tx->submitted >= tx->length) {
 		if (!tx->pad) return -ENODATA;
@@ -423,6 +451,9 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 			size_t sent = size - header - short_bsr_size;
 			block->buffer_status = short_bsr(tx->logical_channel_group,
 							 (sent < remaining ? remaining - sent + am_header : 0) + tail);
+		} else if (!tail && size >= header + remaining) {	/* This block ends the SDU */
+			block->buffer_status = drb_empty_bsr(tx, process, tx->retx ? retx_queued(tx->retx) : 0,
+							     header + remaining, size);
 		}
 	}
 	block->rv = rv_of_irv[block->irv];

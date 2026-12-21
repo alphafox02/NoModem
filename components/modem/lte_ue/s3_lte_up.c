@@ -248,9 +248,11 @@ int s3_lte_up_dns_query(struct s3_lte_up *up, const struct s3_lte_as_sec *as, co
 	up->dns_id = id;
 	up->sport = sport;
 	up->state = S3_LTE_UP_QUERY;
+	up->answered_now = false;
 	uint16_t sequence = up->tx.next_sequence;
 	up->tx = (struct s3_lte_srb1_tx){
 		.next_sequence = sequence, .logical_channel_group = up->lcg, .lcid = up->lcid,
+		.empty_report = &up->answered_now,
 	};
 	return size;
 }
@@ -291,6 +293,7 @@ static __attribute__((noinline, noclone)) /* keeps the measured code */ int up_n
 	tx->report_buffer = true;
 	up->query = (uint8_t)k;
 	up->state = S3_LTE_UP_QUERY;
+	up->answered_now = false;
 	up->watch = up->polls = 0;
 	up->query_end = up->requeued = 0;
 	up->rx.expect = false;
@@ -413,6 +416,7 @@ static int up_sink_take(struct s3_lte_up *up, const uint8_t *ip, size_t size)
 	up_sink(up_sink_arg, ip, size);
 	if (up->state != S3_LTE_UP_QUERY) return 0;
 	up->state = S3_LTE_UP_ANSWERED;
+	up->answered_now = true;
 	up->answered |= 1UL << up->query;
 	return 1;
 }
@@ -441,9 +445,11 @@ int s3_lte_up_ip_first(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uin
 
 	up->ul_size = (uint8_t)n;
 	up->state = S3_LTE_UP_QUERY;
+	up->answered_now = false;
 	const uint16_t sequence = up->tx.next_sequence;
 	up->tx = (struct s3_lte_srb1_tx){
 		.next_sequence = sequence, .logical_channel_group = up->lcg, .lcid = up->lcid,
+		.empty_report = &up->answered_now,
 	};
 	return n;
 }
@@ -494,7 +500,10 @@ static int up_deliver(struct s3_lte_up *up, const struct s3_lte_as_sec *as, size
 	if (k > up->query) return 0;
 	if (k == up->query ? up->state == S3_LTE_UP_ANSWERED : (up->answered >> k) & 1U) return 0;
 	up->answered |= 1UL << k;
-	if (k == up->query) up->state = S3_LTE_UP_ANSWERED;
+	if (k == up->query) {
+		up->state = S3_LTE_UP_ANSWERED;
+		up->answered_now = true;
+	}
 	if (k) return 1;	/* up->reply stays query 0's */
 	r->delta = (uint16_t)delta;
 	r->sport = udp.sport;

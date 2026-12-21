@@ -99,6 +99,9 @@ struct s3_lte_srb1_tx {
 	/* MAC LCID: 0 means SRB1 (LCID 1); a DRB sets its own (3 and up). */
 	uint8_t lcid;
 	bool report_buffer;
+	/* DRB: while *empty_report (no answer awaited), the block that leaves nothing owed reports an empty buffer;
+	 * NULL for never. A pointer, so it stays the bearer's through s3_lte_up_swap_tx. */
+	const bool *empty_report;
 	/* RLC STATUS PDU for the downlink, sent ahead of new data once queued; control_lcid: its LCID, 0 lcid's. */
 	bool control_pending;
 	uint8_t control_size, control_lcid;

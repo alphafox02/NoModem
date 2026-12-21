@@ -763,8 +763,10 @@ int s3_lte_up_status(const struct s3_lte_up *up, uint8_t *out, size_t capacity)
 		len = s3_lte_rlc_status_encode(&status, out, capacity);
 		if (len != -ENOSPC || n <= 1U) break;
 	}
-	if (len <= 0 || !up->store) return len;
-	/* Store: missing byte ranges instead of whole SNs while that fits. */
+	if (len <= 0) return len;
+	/* Missing byte ranges instead of whole SNs while that fits: around the pieces the store holds, and VR(R)'s
+	 * from seg_so on even with no store. Asked for whole, srsRAN resends VR(R) from so 0, cut into the same
+	 * segments each time, so a segment that keeps being missed would run the SN out of retransmissions. */
 	for (unsigned exact = 0, k = 0; k < n; k++) {
 		struct s3_lte_rlc_status st = {.ack_sn = status.ack_sn};
 		bool fits = true;

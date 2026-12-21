@@ -71,6 +71,26 @@ static int setup_live_rb(const struct esp_sdr_ul_grant *predicted, const struct 
 	return rb;
 }
 
+/* PRBs kept clear for the PUCCH at the top of the band: the lab cell's grants end at PRB 46. */
+enum { setup_pucch_edge_prbs = 3 };
+
+/* A format 0 PRACH takes 6 PRBs from prach_rb in its subframes (TS 36.211 5.7.1), where the eNodeB cannot repeat
+ * a PUSCH in place: it moves the retransmission with a DCI (adaptive, RV in I_MCS 29-31) or suspends it. True when
+ * the PUSCH of row delta on grant's PRBs meets it. */
+static bool setup_prach_clash(const struct rach_setup_uplink *setup, unsigned delta,
+			      const struct esp_sdr_ul_grant *grant)
+{
+	const struct rach_options *options = setup->options;
+	const unsigned subframe = (setup->msg4_subframe + delta + 4U) % 10U;
+	uint32_t rb, width;
+	if (options->prach_rb < 0 || riv_to_rb(grant->riv, setup_bandwidth_prbs, &rb, &width)) return false;
+	/* Without the frame number an even-frame configuration counts in every frame. */
+	if (!esp_sdr_prach_format0_opportunity(options->common.prach_index, 0, subframe) &&
+	    !esp_sdr_prach_format0_opportunity(options->common.prach_index, 1, subframe)) return false;
+	const uint32_t prach = (uint32_t)options->prach_rb;
+	return rb < prach + 6U && prach < rb + width;
+}
+
 /* Non-adaptive retransmission (NAR) of a grant the S3 decoded but did not send on: before any PUSCH from us
  * the eNodeB answers the DTX with PHICH NACK and waits for the copies of 36.321 5.4.2.2 at d + 12, 20, 28, 36
  * (RV 2, 3, 1, 0). missed: index k >= 1 sent at d + 4 + 8k. */
@@ -710,6 +730,25 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 			if (previous->stale) predicted.ndi = !previous->ndi;
 			if (raster) predicted.ndi = prior.ndi;	/* the same in every grant */
 		}
+		/* The first copy so far that met the PRACH: there the eNodeB moved the block above the PRACH, keeping the
+		 * width (srsENB's adaptive retransmission), and later copies stay there. Stage it there. A move on this
+		 * copy comes with a DCI; one on an earlier copy, with the PHICH alone. */
+		unsigned clash_k = 0;
+		for (unsigned k = 1; k <= nar_k && !clash_k; k++) {
+			const unsigned copy_delta = delta - (nar_k - k) * S3_LTE_FDD_UL_HARQ_PROCESSES;
+			if (setup_prach_clash(setup, copy_delta, &predicted)) clash_k = k;
+		}
+		bool nar_moved = false;
+		if (clash_k) {
+			uint32_t staged_rb, width;
+			const uint32_t above = (uint32_t)setup->options->prach_rb + 6U;
+			if (!riv_to_rb(predicted.riv, setup_bandwidth_prbs, &staged_rb, &width) &&
+			    above + width <= setup_bandwidth_prbs - setup_pucch_edge_prbs) {
+				predicted.riv = setup_riv(above, width);
+				nar_moved = true;
+			}
+		}
+		const bool nar_dci = clash_k && (clash_k == nar_k || !nar_moved);
 		uint32_t started = sdr_cycles32();
 		int rb = 0;
 		struct s3_lte_srb1_tb block = {0};
@@ -743,8 +782,9 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		if (consumed >= 0 && captured) msg3_real_stage_capture_done(capture_words);
 		if (consumed >= 0 && deferred) msg3_real_stage_until(sdr_cycles32());
 		/* A NAR row reads only the PHICH: a NACK fires without the ~2.2 ms DCI decode. After an ACK or unreadable
-		 * PHICH the DCI is decoded and setup_nar_mode() switches to RV 0 rows. */
-		const unsigned nar_phich = nar_k && consumed >= 0 && captured ?
+		 * PHICH the DCI is decoded and setup_nar_mode() switches to RV 0 rows. A copy that meets the PRACH waits for
+		 * the DCI that moves it (nar_dci). */
+		const unsigned nar_phich = nar_k && !nar_dci && consumed >= 0 && captured ?
 			rach_read_nar_phich(ue, setup, &capture, (unsigned)rb, predicted.dmrs, &decoded) : 0U;
 		const bool nar_fire = nar_phich == setup_nar_phich_nack;	/* an unreadable PHICH counts as none */
 		bool found = !nar_fire && captured &&

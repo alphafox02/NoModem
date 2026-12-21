@@ -518,7 +518,7 @@ static int up_rx_in_order(struct s3_lte_up *up, const struct s3_lte_as_sec *as, 
 {
 	struct s3_lte_up_rlc_rx *rx = &up->rx;
 	size_t end = amd->so + amd->size;
-	if (amd->so > rx->seg_so || end <= rx->seg_so) return 0;
+	if (amd->so > rx->seg_so || (end <= rx->seg_so && amd->size)) return 0;	/* an empty PDU still counts */
 	s3_lte_rlc_amd_trim(amd, rx->seg_so - amd->so);
 	if (amd->lsf) {
 		const bool heard = rx->high != rx->vr_r;	/* an SN ahead of VR(R) was heard */
@@ -528,6 +528,10 @@ static int up_rx_in_order(struct s3_lte_up *up, const struct s3_lte_as_sec *as, 
 		if (((rx->high - rx->vr_r) & 1023U) >= S3_LTE_RLC_SN_MOD / 2U) rx->high = rx->vr_r;
 	} else {
 		rx->seg_so = (uint16_t)end;
+	}
+	if (!amd->size) {
+		rx->sdu_open = false;	/* An empty PDU: whatever was open lost its end. */
+		return 0;
 	}
 
 	const uint8_t *data = amd->data;
@@ -644,7 +648,7 @@ static int up_drain(struct s3_lte_up *up, const struct s3_lte_as_sec *as, unsign
 		struct s3_lte_up_held *h = &s->slot[i];
 		if (!h->size) continue;
 		const bool now = h->sn == rx->vr_r;
-		if (now ? h->end <= rx->seg_so : ((h->sn - rx->vr_r) & 1023U) >= S3_LTE_RLC_SN_MOD / 2U) {
+		if (now ? h->end <= rx->seg_so && h->end != h->so : ((h->sn - rx->vr_r) & 1023U) >= S3_LTE_RLC_SN_MOD / 2U) {
 			up_free(s, h);
 			continue;
 		}

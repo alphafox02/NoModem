@@ -102,7 +102,7 @@ enum { max_lis = S3_LTE_RLC_MAX_LIS, hold_record = 2 };
 
 int s3_lte_rlc_amd_parse(const uint8_t *pdu, size_t size, struct s3_lte_rlc_amd *amd)
 {
-	if (!pdu || size < 3 || !(pdu[0] & 0x80U)) return -EBADMSG;
+	if (!pdu || size < 2 || !(pdu[0] & 0x80U)) return -EBADMSG;
 	/* RF: a resegmented AMD PDU segment, with LSF and SO after the SN. */
 	amd->segment = pdu[0] & 0x40U;
 	if (amd->segment && size < 5) return -EBADMSG;
@@ -125,7 +125,9 @@ int s3_lte_rlc_amd_parse(const uint8_t *pdu, size_t size, struct s3_lte_rlc_amd 
 		total += field & 0x7ffU;
 	}
 	size_t header = (in.pos + 7) / 8;
-	if (header + total >= size || amd->so + (size - header) > S3_LTE_RLC_SO_END) return -EBADMSG;
+	/* A whole PDU with no data: srsRAN builds one when PDCP discards the SDU it held. Taken as an SN in. */
+	const bool empty = !amd->segment && !amd->lis && size == header;
+	if ((!empty && header + total >= size) || amd->so + (size - header) > S3_LTE_RLC_SO_END) return -EBADMSG;
 	amd->data = pdu + header;
 	amd->size = size - header;
 	return 0;
@@ -159,6 +161,10 @@ static int reassemble(struct s3_lte_rlc_am_rx *rx, const struct s3_lte_rlc_amd *
 	size_t left = amd->size;
 	int delivered = 0;
 
+	if (!left) {
+		rx->sdu_open = false;	/* An empty PDU: whatever was open lost its end. */
+		return 0;
+	}
 	for (unsigned i = 0; i <= amd->lis; i++) {
 		size_t length = i < amd->lis ? amd->li[i] : left;
 		bool starts = i > 0 || !(amd->fi & 2U);
@@ -240,7 +246,7 @@ int s3_lte_rlc_am_rx_pdu(struct s3_lte_rlc_am_rx *rx, const uint8_t *pdu, size_t
 	/* SN VR(R), whole or a segment: take the bytes from seg_so on, in order. */
 	if (!rx->vr_h) rx->vr_h = 1;
 	size_t end = amd.so + amd.size;
-	if (amd.so > rx->seg_so || end <= rx->seg_so) return 0; /* A byte gap, or nothing new. */
+	if (amd.so > rx->seg_so || (end <= rx->seg_so && amd.size)) return 0; /* A byte gap, or nothing new. */
 	s3_lte_rlc_amd_trim(&amd, rx->seg_so - amd.so);
 	int delivered = reassemble(rx, &amd, deliver, context);
 	if (!amd.lsf) {
@@ -355,7 +361,7 @@ int s3_lte_rlc_am_sink_pdu(struct s3_lte_rlc_am_sink *rx, const uint8_t *pdu, si
 	/* SN VR(R): whole, or segments in order from seg_so to the last one. */
 	if (!rx->vr_h) rx->vr_h = 1;
 	size_t end = amd.so + amd.size;
-	if (amd.so > rx->seg_so || end <= rx->seg_so) return 0;
+	if (amd.so > rx->seg_so || (end <= rx->seg_so && amd.size)) return 0;
 	if (!amd.lsf) {
 		rx->seg_so = (uint16_t)end;
 		return 0;

@@ -4,8 +4,6 @@
 #include <errno.h>
 #include <string.h>
 
-/* In s3_softsim.c (S3 AES); declared here as Onomondo's aes_wrap.h needs that library's types. */
-int aes_128_encrypt_block(const uint8_t *key, const uint8_t *in, uint8_t *out);
 
 static void put_be32(uint8_t *b, uint32_t v)
 {
@@ -183,20 +181,27 @@ int s3_lte_eia2(const uint8_t key[16], uint32_t count, uint8_t bearer, uint8_t d
 	size_t total = 64 + bits;
 	size_t blocks = (total + 127) / 128;
 	size_t bytes = (bits + 7) / 8;
-	count_block(prefix, count, bearer, direction);
-	int rc = aes_128_encrypt_block(key, x, sub);
-	cmac_double(sub);
-	if (total % 128) cmac_double(sub);
-	for (size_t b = 0; rc == 0 && b < blocks; b++) {
-		for (size_t i = 0, at = 16 * b; i < 16; i++, at++) {
-			block[i] = at < 8 ? prefix[at] : at - 8 < bytes ? msg[at - 8] : 0;
+	struct s3_aes128 aes;
+	int rc = s3_aes128_key(&aes, key);
+	if (rc == 0) {
+		count_block(prefix, count, bearer, direction);
+		s3_aes128_block(&aes, x, sub);
+		cmac_double(sub);
+		if (total % 128) cmac_double(sub);
+		for (size_t b = 0; b < blocks; b++) {
+			for (size_t i = 0, at = 16 * b; i < 16; i++, at++) {
+				block[i] = at < 8 ? prefix[at] : at - 8 < bytes ? msg[at - 8] : 0;
+			}
+			size_t end = total - 128 * b; /* Bits from this block on; < 128: an incomplete last block. */
+			if (end < 128) {
+				block[end / 8] = (uint8_t)((block[end / 8] & 0xff00U >> end % 8) | 0x80U >> end % 8);
+			}
+			for (unsigned i = 0; i < 16; i++) x[i] ^= block[i] ^ (b == blocks - 1 ? sub[i] : 0);
+			s3_aes128_block(&aes, x, x);
 		}
-		size_t end = total - 128 * b; /* Bits from this block on; < 128: an incomplete last block. */
-		if (end < 128) block[end / 8] = (uint8_t)((block[end / 8] & 0xff00U >> end % 8) | 0x80U >> end % 8);
-		for (unsigned i = 0; i < 16; i++) x[i] ^= block[i] ^ (b == blocks - 1 ? sub[i] : 0);
-		rc = aes_128_encrypt_block(key, x, x);
+		memcpy(mac, x, 4);
 	}
-	if (rc == 0) memcpy(mac, x, 4);
+	s3_aes128_wipe(&aes);
 	wipe(sub, sizeof(sub));
 	wipe(x, sizeof(x));
 	wipe(block, sizeof(block));
@@ -208,15 +213,17 @@ int s3_lte_eea2(const uint8_t key[16], uint32_t count, uint8_t bearer, uint8_t d
 {
 	uint8_t counter[16], stream[16];
 	size_t bytes = (bits + 7) / 8;
-	int rc = 0;
+	struct s3_aes128 aes;
+	int rc = s3_aes128_key(&aes, key);
 	count_block(counter, count, bearer, direction);
 	for (size_t at = 0; rc == 0 && at < bytes; at += 16) {
-		rc = aes_128_encrypt_block(key, counter, stream);
-		for (size_t i = at; rc == 0 && i < at + 16 && i < bytes; i++) out[i] = in[i] ^ stream[i - at];
+		s3_aes128_block(&aes, counter, stream);
+		for (size_t i = at; i < at + 16 && i < bytes; i++) out[i] = in[i] ^ stream[i - at];
 		for (int i = 15; i >= 0 && ++counter[i] == 0; i--) {
 		}
 	}
 	if (rc == 0 && bits % 8) out[bytes - 1] &= (uint8_t)(0xff00U >> (bits % 8));
+	s3_aes128_wipe(&aes);
 	wipe(stream, sizeof(stream));
 	wipe(counter, sizeof(counter));
 	return rc ? -EIO : 0;

@@ -3,11 +3,19 @@
 #define S3_LTE_SEC_H_
 
 /* EPS security (TS 33.401): the KDF (TS 33.220 annex B), 128-EIA2, 128-EEA2 and the NAS security context
- * (TS 24.301 4.4), over aes_128_encrypt_block(). No logging, no key copies: temporaries are wiped. */
+ * (TS 24.301 4.4), over AES-128 (s3_aes.c). No logging, no key copies: temporaries are wiped. */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* AES-128 with its round keys expanded once (s3_aes.c): no heap, so wipe the struct after use. */
+struct s3_aes128 {
+	uint32_t rk[61];
+};
+int s3_aes128_key(struct s3_aes128 *aes, const uint8_t key[16]);	/* 0 or -EIO */
+void s3_aes128_block(const struct s3_aes128 *aes, const uint8_t in[16], uint8_t out[16]);
+void s3_aes128_wipe(struct s3_aes128 *aes);
 
 /* HMAC-SHA-256 (RFC 2104) of msg under key. */
 void s3_lte_hmac_sha256(const uint8_t *key, size_t key_size, const uint8_t *msg, size_t size,

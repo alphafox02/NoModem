@@ -5,7 +5,7 @@ set(uicc ${CMAKE_CURRENT_LIST_DIR}/../../../third_party/onomondo-uicc)
 idf_component_register(SRCS "lte_ue_api.c" "lte_ue_access.c" "lte_ue_setup.c" "lte_ue_session.c"
                             "lte_ue_outcome.c"
                             "s3_lte_attach.c" "s3_lte_dl.c" "s3_lte_nas.c" "s3_lte_up.c"
-                            "s3_softsim.c" "s3_softsim_provision.c"
+                            "s3_softsim.c" "s3_softsim_provision.c" "s3_aes.c"
                             "${uicc}/utils/ss_profile.c"
                             "${uicc}/src/softsim/milenage/milenage.c"
                             "${uicc}/src/softsim/milenage/milenage_usim.c"

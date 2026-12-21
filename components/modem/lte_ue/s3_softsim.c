@@ -175,13 +175,3 @@ void ss_memzero(void *ptr, size_t len)
 	while (len--) *byte++ = 0;
 }
 
-/* Software AES for Milenage and NAS/AS security. */
-int aes_128_encrypt_block(const uint8_t *key, const uint8_t *input, uint8_t *output)
-{
-	void *ctx = aes_encrypt_init(key, 16);
-
-	if (!ctx) return -ENOMEM;
-	aes_encrypt(ctx, input, output);
-	aes_encrypt_deinit(ctx);
-	return 0;
-}

@@ -66,6 +66,12 @@ lte_ue_err_t lte_ue_start(const struct lte_ue_config *config, lte_ue_t **handle)
 	ue->out = config->trace ? config->trace : quiet;
 	ue->out_arg = config->trace_arg;
 	if (lte_phy_mem_init() != 0) return LTE_UE_ERR_RADIO_FAILED;
+#if CONFIG_SPIRAM
+	/* Downlink HARQ soft combining keeps its ~300 KB in PSRAM; without PSRAM it stays off. */
+	static int16_t *harq_soft;
+	if (!harq_soft) harq_soft = heap_caps_malloc(ESP_SDR_DL_HARQ_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	esp_sdr_dl_harq_set(harq_soft);
+#endif
 	esp_sdr_seq_pregen();
 	(void)esp_sdr_tx_set_gain(0);
 	(void)esp_sdr_rx_set_gain(40);

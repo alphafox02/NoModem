@@ -1,2 +1,7 @@
 # Leave room for the LTE arena and use the component allocator on S31.
 CONFIG_HEAP_TLSF_USE_ROM_IMPL=n
+# The PSRAM holds the downlink HARQ soft buffers, and only what asks for it: Wi-Fi, lwIP and the radio stay in
+# internal RAM. A board without PSRAM still boots, without soft combining.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y

@@ -331,6 +331,7 @@ struct rach_session {
 	struct s3_lte_session s;
 	struct dl_tx_event ev;
 	uint16_t listen_to;	/* after_msg4: no FINISH of a part-sent query before */
+	uint16_t reconf_until;	/* after_msg4: a resume's wait for its Reconfiguration (knock_reconf_wait_ms), 0 none */
 	/* Our DRB STATUS for the current query's end: its bytes, 0 none; whether the last one sent NACKed. */
 	uint8_t tail[8], tail_size;
 	bool tail_nacked;
@@ -346,6 +347,11 @@ enum { dl_session_finish_ms = 40 };	/* 5 DL HARQ rounds after a part-sent query'
 /* Knock contention resolution (TS 36.321 5.1.5): a UL grant for the C-RNTI from Msg3 + 3 to + knock_seed_ms,
  * on the session timing re-anchored on this try's RAR. */
 enum { knock_seed_ms = 64 };
+
+/* After a resume srsRAN sends an RRCConnectionReconfiguration and holds the DRB's downlink until the
+ * ReconfigurationComplete; its PDCP drops what waits past discardTimer (150 ms by default). Until that reply goes,
+ * or this long, no DRB data goes up and our SRB1 replies are not held for a DNS answer. */
+enum { knock_reconf_wait_ms = 400 };
 
 /* RLC AM resend of the DRB's NACKed AMD PDUs: PHICH may have ACKed a PDU the eNodeB never decoded. */
 enum { dl_resend_grants = 96 };	/* subframes a resend loop may run after its seed */

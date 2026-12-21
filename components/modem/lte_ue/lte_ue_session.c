@@ -342,6 +342,7 @@ static SDR_NOINLINE bool rach_knock_stop_run(struct lte_ue *ue, struct rach_setu
 	memcpy(options->ccch, request, sizeof(request));
 	if (got < 0) return false;
 	ue->knock.failed = false;
+	session.reconf_until = (uint16_t)(rach_after_msg4(setup->msg4_cycle) + knock_reconf_wait_ms);
 	s3_lte_srb1_knocked(&setup->tx);
 	s3_softsim_udp_knocked();	/* the other transmitter, swapped or not */
 	struct s3_lte_srb1_tx *const drb_tx = swapped ? &setup->tx : &up->tx;
@@ -708,8 +709,10 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		unsigned delta = ahead < 0 ? 1U : (unsigned)(ahead / cycles_per_subframe) + 1U;
 		/* The hole wait: only our DRB NACK STATUS may send. */
 		const bool hole = s3_lte_up_hole_hold(up, delta, ue->g1.hole_at);
+		/* A resume's Reconfiguration not yet answered: the eNodeB sends no DRB data before our reply. */
+		const bool reconf = delta < session.reconf_until;
 		/* SRB1 PDUs wait while the DNS answer is pending (S3_LTE_UP_HOLD_MS, at most S3_LTE_UP_HOLD_MAX_MS). */
-		const bool hold = s3_lte_up_hold(up, delta, rach_next_query(ue));
+		const bool hold = !reconf && s3_lte_up_hold(up, delta, rach_next_query(ue));
 		if (stop_on_nas && dl->rx.pdus && !hold) return true;
 		/* A failed block repeats 8 subframes later; in a session use a 5 ms grid (8 captures meet every phase of a
 		 * 5-copy train). */
@@ -757,7 +760,7 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			if (gate == 2) continue;
 			if (gate == 3) return false;
 		}
-		if (!pinned && dl->udp_at && ue->attach_gate.state != ac_wait &&
+		if (!pinned && !reconf && dl->udp_at && ue->attach_gate.state != ac_wait &&
 		    (delta >= dl->udp_at || (!hold_poll && srb1->submitted == srb1->length &&
 					     srb1->acknowledged + s3_lte_srb1_owed_bytes(srb1) >= srb1->length))) {
 			dl->udp_at = 0;
@@ -767,13 +770,13 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			continue;
 		}
 		const bool resend = s3_softsim_udp_resend_due();
-		if (resend && !hole && !pinned) {
+		if (resend && !hole && !pinned && !reconf) {
 			rach_dl_resend(ue, setup, dl, msg4, length);
 			rach_catch_open(setup, false);
 			continue;
 		}
 		/* The next query once the previous one is sent and answered, or S3_LTE_SESSION_REPLY_MS after it. */
-		if (!pinned && session.s.due && delta >= session.s.due) {
+		if (!pinned && !reconf && session.s.due && delta >= session.s.due) {
 			const struct s3_lte_srb1_tx *q = &up->tx;
 			const enum s3_lte_session_do act =
 				s3_lte_session_next(&session.s, delta, q->submitted >= q->length ? S3_LTE_PREV_SENT :
@@ -1226,6 +1229,7 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 		if (n <= 0) continue;
 		rach_dl_reply(ue, setup, dl, msg4, length, dl->reply, n, rev->reply, false);
 		memset(dl->reply, 0, sizeof(dl->reply)); /* RES */
+		if (rev->reply == S3_LTE_REPLY_RECONFIG_COMPLETE) session.reconf_until = 0;
 		replies++;
 		struct s3_lte_srb1_event follow;
 		bool udp = false;

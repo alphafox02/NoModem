@@ -9,6 +9,7 @@
 #include <string.h>
 #include <complex.h>
 #include "sdr_os.h"
+#include "esp_heap_caps.h"
 #include "srsran/phy/utils/vector.h"
 #include <esp_sdr/msg3_real.h>
 #include "lte_phy_internal.h"
@@ -29,7 +30,14 @@ static inline struct pusch_workspace *arena_now(void)
 int pusch_arena_init(void)
 {
 	if (pusch_arena == NULL) {
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_SPIRAM
+		/* On the S31 the internal heap left for this is RTC RAM, where the decodes that use it run about 13 times
+		 * slower than in cached PSRAM (a Msg4: 55 ms against 4 ms). */
+		uint8_t *block = heap_caps_malloc(PUSCH_ARENA_BYTES + 15U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+		if (block == NULL) block = sdr_malloc(PUSCH_ARENA_BYTES + 15U);
+#else
 		uint8_t *block = sdr_malloc(PUSCH_ARENA_BYTES + 15U);
+#endif
 
 		if (block == NULL) {
 			return -ENOMEM;

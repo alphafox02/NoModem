@@ -296,8 +296,9 @@ void fft1024_fwd_sc16(int16_t* d)
   (void)FFT2R_SC16(d, 1024, (int16_t*)w16_1024_table);
   bitrev1024_sc16(d);
 #else
-  /* PIE loads require aligned DRAM. The radio task's arena is in RTCRAM and needs a bounce buffer. The PHY
-   * worker and uplink renderers use aligned SDR banks in DRAM, so their concurrent FFTs run in place. */
+  /* PIE loads require aligned DRAM. The radio task's arena (PSRAM, or RTC RAM without it) needs a bounce
+   * buffer. The PHY worker and uplink renderers use aligned SDR banks in DRAM, so their concurrent FFTs run in
+   * place. */
   if (esp_ptr_in_dram(d) && ((uintptr_t)d & 15U) == 0U) {
     (void)FFT2R_SC16(d, 1024, (int16_t*)w16_1024_table);
   } else {

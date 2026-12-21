@@ -9,13 +9,6 @@
 /* SRB1's RLC resend record (DRAM: RTC slow memory is full); keeps one reply back in the unused store slot. */
 static uint8_t srb1_prev[40];
 
-#if CONFIG_IDF_TARGET_ESP32S31
-static struct {
-	uint64_t msg5_anchor;
-	uint16_t rnti;
-} msg5_timing;
-#endif
-
 struct rach_session session;
 /* Hold mode: packet 0 is polled every dl_hold_poll_ms. */
 static bool hold_poll;
@@ -179,9 +172,9 @@ static int rach_sr(struct lte_ue *ue, struct rach_setup_uplink *setup, const uin
 	(void)reply;
 #endif
 	const int sr = timed ? rach_request_sr_ded(ue, setup->options, setup->rar, setup->msg4_subframe, tti0,
-						    setup->msg4_cycle, resource, index) :
-			     rach_request_sr(ue, setup->options, setup->rar, (int)setup->msg4_subframe, setup->msg4_cycle,
-					     msg4, length);
+						    rach_ul_base(setup), resource, index) :
+			     rach_request_sr(ue, setup->options, setup->rar, (int)setup->msg4_subframe,
+					     rach_ul_base(setup), msg4, length);
 	if (sr >= 0) {
 		hold_sr.last_at = (uint16_t)sr;
 		hold_sr.last_sent = true;
@@ -274,6 +267,7 @@ static SDR_NOINLINE int rach_knock_seed(struct lte_ue *ue, struct rach_setup_upl
 {
 	if (s3_lte_knock_anchor(&setup->msg4_cycle, setup->msg4_subframe, ue->knock.rar_cycle,
 				ue->knock.rar_subframe, cycles_per_subframe) != 0) return -2;
+	setup->msg4_cycle += (uint64_t)setup->rx_skew;	/* the knock's RACH timed the uplink: the downlink keeps its skew */
 	ue->ul_grant_cp_drift = 0;
 	/* Rounded: the Msg3 target is TA (and the offsets) ahead of its subframe. */
 	const unsigned msg3 = rach_cycle_ms(setup->msg4_cycle, ue->knock.msg3, cycles_per_subframe / 2U);
@@ -1003,16 +997,6 @@ static void rach_dl_send(struct lte_ue *ue, struct rach_setup_uplink *setup,
 	const bool own = ev != &session.ev;	/* not a later packet of the session */
 	/* SRB1 before the bearer: a loop that left bytes without PHICH ACK gets another SR round. */
 	const bool retry = ue->raster.left || (!s3_softsim_bearer() && setup->tx.lcid <= 2);
-#if CONFIG_IDF_TARGET_ESP32S31
-	/* The first SR and Msg5 succeeded on the original transmit clock.
-	 * A ring restart can move the receive CP estimate by several us.
-	 * Keep early reply SR/PUSCH timing on the known transmit epoch.
-	 * Restore DL tracking before listening again. */
-	const uint64_t receive_anchor = setup->msg4_cycle;
-	const bool use_msg5 = retry && msg5_timing.msg5_anchor && setup->rar->temp_crnti == msg5_timing.rnti &&
-		rach_after_msg4(receive_anchor) < setup->sn_done_tx + 500U && !ue->knock.trying;
-	if (use_msg5) setup->msg4_cycle = msg5_timing.msg5_anchor;
-#endif
 	/* A repeated send gives up after two SRs without a seed (~110 ms deaf, not 220). */
 	const unsigned srs = retry && ev->sends > 1 ? 2U : dl_reply_srs;
 	unsigned rounds = 0, idle = 0;
@@ -1048,10 +1032,6 @@ static void rach_dl_send(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		idle = setup->tx.acknowledged > acked ? 0 : idle + 1;
 		if (!rach_retry_due(setup->stop_dry, ++rounds, idle, setup->tx.acknowledged, setup->tx.length)) break;
 	}
-#if CONFIG_IDF_TARGET_ESP32S31
-	if (use_msg5 && !ue->knock.trying && setup->rar->temp_crnti == msg5_timing.rnti)
-		setup->msg4_cycle = receive_anchor;
-#endif
 	if (retry) ue->attempt.retry_at = (uint16_t)(rach_after_msg4(setup->msg4_cycle) + setup_retry_listen_ms);
 	ev->sent = (uint16_t)setup->tx.submitted;
 	ev->acked = (uint16_t)setup->tx.acknowledged;
@@ -1215,10 +1195,6 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 	memset(&pin, 0, sizeof(pin));
 	hold_sr.other = 0;
 	hold_sr.last_sent = false;
-#if CONFIG_IDF_TARGET_ESP32S31
-	msg5_timing.msg5_anchor = setup->msg4_cycle;
-	msg5_timing.rnti = setup->rar->temp_crnti;
-#endif
 	dl->run_count = 1;
 	/* The first TA deadline, latched before the replies' PDUs move sn_done_tx. */
 	const unsigned done = setup->sn_done_tx + 4U;	/* its PUSCH */
@@ -1227,8 +1203,13 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 	setup->ta_on = setup->sn_done_tx && !ue->raster.left;	/* a raster's rows cannot move onto a TA copy */
 	/* Every SRB1 PDU goes whole to s3_softsim_answer_srb1() (PDCP COUNTs, AS security). */
 	/* The SetupComplete loop's last grant measured the drift since Msg4. */
-	setup->msg4_cycle += (int64_t)lround(CLAMP(ue->ul_grant_cp_drift, -128, 128) *
-					     LTE_DL_CYCLES_PER_SAMPLE);
+	const int64_t realign = lround(CLAMP(ue->ul_grant_cp_drift, -128, 128) * LTE_DL_CYCLES_PER_SAMPLE);
+	setup->msg4_cycle += (uint64_t)realign;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The S31's grant captures find the downlink ~120 samples after the RACH's time base, every link (not clock
+	 * drift, ~0.1 ppm here). The uplink keeps the RACH's timing: SRs sent 8 us late go undetected. */
+	setup->rx_skew += realign;
+#endif
 	ue->ul_grant_cp_drift = 0;
 	unsigned end = S3_LTE_WINDOW_MAX, replies = 0;
 	while (rach_dl_listen(ue, setup, dl, end, replies < dl_replies, msg4, length)) {

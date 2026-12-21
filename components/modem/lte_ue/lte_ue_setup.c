@@ -455,7 +455,7 @@ static int rach_follow_setup_feedback(struct lte_ue *ue, struct rach_setup_uplin
 		delta += 8U;
 		uint64_t expected = setup->msg4_cycle + delta * (uint64_t)cycles_per_subframe;
 		uint64_t at = expected - feedback_lead_us * cycles_per_us;
-		uint32_t target = (uint32_t)expected + 4U * cycles_per_subframe +
+		uint32_t target = (uint32_t)(expected - (uint64_t)setup->rx_skew) + 4U * cycles_per_subframe +
 			(uint32_t)rach_uplink_offset_cycles(setup->rar->timing_advance);
 		struct esp_sdr_rx_burst burst;
 		uint64_t observed;
@@ -783,7 +783,7 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 			remember_setup_grant(setup, process, &decoded.grant);
 			setup_rb_vote(&votes, &decoded.grant);
 		}
-		uint32_t target = (uint32_t)expected + 4U * cycles_per_subframe +
+		uint32_t target = (uint32_t)(expected - (uint64_t)setup->rx_skew) + 4U * cycles_per_subframe +
 				  (uint32_t)rach_uplink_offset_cycles(setup->rar->timing_advance);
 		int32_t margin = (int32_t)(target - sdr_cycles32()) / cycles_per_us;
 		int tx = consumed < 0 ? consumed : -ENOMSG;
@@ -1005,10 +1005,10 @@ static int setup_request_sr(struct lte_ue *ue, const struct rach_setup_uplink *s
 		}
 #endif
 		const int ret = rach_request_sr_ded(ue, setup->options, setup->rar, setup->msg4_subframe,
-						    msg4_tti, setup->msg4_cycle, sr->resource, sr->index);
+						    msg4_tti, rach_ul_base(setup), sr->resource, sr->index);
 		return ret;
 	}
-	return rach_request_sr(ue, setup->options, setup->rar, setup->msg4_subframe, setup->msg4_cycle,
+	return rach_request_sr(ue, setup->options, setup->rar, setup->msg4_subframe, rach_ul_base(setup),
 			       msg4, length);
 }
 

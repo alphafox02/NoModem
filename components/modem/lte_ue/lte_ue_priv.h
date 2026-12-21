@@ -175,6 +175,9 @@ struct rach_setup_uplink {
 	const struct rach_options *options;
 	const struct esp_sdr_rar *rar;
 	uint64_t msg4_cycle;
+	/* S31: cycles msg4_cycle runs ahead of the uplink's time base (rach_ul_base): the session's first realignment to
+	 * the downlink, which the RACH's timing advance already covers on the uplink. 0 on the S3. */
+	int64_t rx_skew;
 	unsigned msg4_subframe;
 	unsigned limit;		/* Last grant subframe after Msg4 of a send loop. */
 	bool retime;		/* Re-anchor msg4_cycle on each grant's CP lock (late sends). */
@@ -207,6 +210,12 @@ struct rach_setup_uplink {
 	bool no_ta_hold;
 	struct s3_lte_ta ta;
 };
+
+/* The uplink's Msg4 time base: SR, PUCCH and PUSCH instants count from it. */
+static inline uint64_t rach_ul_base(const struct rach_setup_uplink *setup)
+{
+	return setup->msg4_cycle - (uint64_t)setup->rx_skew;
+}
 
 /* lte_ue.raster: the row distance, rows after an SR or a block whose BSR asks for more, silent SRs. */
 enum { raster_ms = 10, raster_rows = 5, raster_silent = 24 };

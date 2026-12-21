@@ -16,6 +16,9 @@ typedef int sdr_atomic_val_t;
 #define sdr_atomic_dec(p) (--*(p))
 #define sdr_atomic_cas(p,o,n) ((*(p) == (o)) ? (*(p) = (n), 1) : 0)
 #define sdr_cycles32() 0
+/* The test sets the clock (HARQ soft-combining windows). */
+extern uint64_t host_cycles;
+#define sdr_cycles64() host_cycles
 #define sdr_us_to_cycles(us) ((us) * 320)
 
 #define sdr_cycles_to_us(cycles) ((cycles) / 320U)

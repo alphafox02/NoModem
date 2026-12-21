@@ -200,6 +200,20 @@ int esp_sdr_dl_crnti_from_capture(const uint32_t *words, int count, int start, u
 				  struct esp_sdr_dl_assignment *info);
 /* A check after the DCI hit (NULL: none): true skips the PDSCH decode, returning -EALREADY with info filled. */
 void esp_sdr_dl_crnti_set_skip(bool (*skip)(const struct esp_sdr_dl_assignment *info));
+/* Downlink HARQ soft combining (36.321 5.3.2.2): a copy of a block that fails its CRC keeps its soft bits, and the
+ * process's next copy (same RNTI, NDI and TBS, rv not 0, within ESP_SDR_DL_HARQ_MS) decodes with both. soft:
+ * ESP_SDR_DL_HARQ_BYTES in any memory the CPU reads (PSRAM is fine), 2-byte aligned; NULL turns it off. Drops kept
+ * copies. */
+#define ESP_SDR_DL_HARQ_PROCESSES 8U
+#define ESP_SDR_DL_HARQ_INPUT_MAX (3U * (6144U + 4U))	/* the turbo input of the largest code block */
+#define ESP_SDR_DL_HARQ_MS 40U	/* five copies 8 ms apart */
+#define ESP_SDR_DL_HARQ_BYTES ((size_t)ESP_SDR_DL_HARQ_PROCESSES * ESP_SDR_DL_HARQ_INPUT_MAX * sizeof(int16_t))
+void esp_sdr_dl_harq_set(int16_t *soft);
+struct esp_sdr_dl_harq_stats {
+	uint32_t combined;	/* copies decoded with a kept one */
+	uint32_t recovered;	/* of those, blocks that passed their CRC */
+};
+void esp_sdr_dl_harq_stats(struct esp_sdr_dl_harq_stats *stats);
 /* Fast path flags (0 at boot), read at the start of each decode. EXACT: bit-exact speed-ups (int16 FFT bins kept,
  * dummy positions from a list, TB CRC without the 2 KB table). */
 #define ESP_SDR_DL_CRNTI_EXACT 0x2U

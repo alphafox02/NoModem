@@ -824,6 +824,67 @@ static size_t crnti_turbo_bytes(int K)
 }
 
 static bool (*crnti_skip)(const struct esp_sdr_dl_assignment *info);
+
+/* Downlink HARQ soft combining: per process, the turbo input of a copy that failed its CRC (one code block, so
+ * every coded bit has one place in it, 0 where none arrived), added to the next copy of the same block. */
+enum { crnti_harq_cap = 2047 };	/* stays far inside int16: five copies of +-127, each repeated at most twice */
+static struct {
+	int16_t *soft;	/* ESP_SDR_DL_HARQ_PROCESSES x ESP_SDR_DL_HARQ_INPUT_MAX; NULL: off */
+	struct crnti_harq {
+		uint64_t cycle;	/* when the kept copy was decoded */
+		uint16_t rnti, tbs;
+		uint8_t ndi;
+		bool kept;
+	} proc[ESP_SDR_DL_HARQ_PROCESSES];
+	struct esp_sdr_dl_harq_stats stats;
+} crnti_harq;
+
+void esp_sdr_dl_harq_set(int16_t *soft)
+{
+	crnti_harq.soft = soft;
+	memset(crnti_harq.proc, 0, sizeof(crnti_harq.proc));
+}
+
+void esp_sdr_dl_harq_stats(struct esp_sdr_dl_harq_stats *stats)
+{
+	*stats = crnti_harq.stats;
+}
+
+/* A copy of the process's kept block (same RNTI, NDI and TBS, not rv 0: a new block starts with rv 0, within
+ * ESP_SDR_DL_HARQ_MS of the kept copy) adds its soft bits to input. */
+static bool crnti_harq_combine(const struct esp_sdr_dl_assignment *info, uint16_t rnti, int16_t *input, int n)
+{
+	if (!crnti_harq.soft || info->harq_pid >= ESP_SDR_DL_HARQ_PROCESSES || n > (int)ESP_SDR_DL_HARQ_INPUT_MAX) {
+		return false;
+	}
+	const struct crnti_harq *h = &crnti_harq.proc[info->harq_pid];
+	if (!h->kept || h->rnti != rnti || h->ndi != info->ndi || h->tbs != info->tbs || info->rv == 0 ||
+	    sdr_cycles64() - h->cycle > sdr_us_to_cycles(ESP_SDR_DL_HARQ_MS * 1000U)) {
+		return false;
+	}
+	const int16_t *kept = crnti_harq.soft + (size_t)info->harq_pid * ESP_SDR_DL_HARQ_INPUT_MAX;
+	for (int i = 0; i < n; i++) input[i] = (int16_t)CLAMP(input[i] + kept[i], -crnti_harq_cap, crnti_harq_cap);
+	crnti_harq.stats.combined++;
+	return true;
+}
+
+/* After the turbo decode: a failed copy is kept for the next, a decoded block frees its process. */
+static void crnti_harq_done(const struct esp_sdr_dl_assignment *info, uint16_t rnti, const int16_t *input, int n,
+			    bool combined, int ret)
+{
+	if (!crnti_harq.soft || info->harq_pid >= ESP_SDR_DL_HARQ_PROCESSES || n > (int)ESP_SDR_DL_HARQ_INPUT_MAX) {
+		return;
+	}
+	struct crnti_harq *h = &crnti_harq.proc[info->harq_pid];
+	h->kept = ret == 0;
+	if (combined && ret == 1) crnti_harq.stats.recovered++;
+	if (!h->kept) return;
+	memcpy(crnti_harq.soft + (size_t)info->harq_pid * ESP_SDR_DL_HARQ_INPUT_MAX, input, sizeof(*input) * (size_t)n);
+	h->cycle = sdr_cycles64();
+	h->rnti = rnti;
+	h->tbs = info->tbs;
+	h->ndi = info->ndi;
+}
 #if CONFIG_IDF_TARGET_ESP32S31
 /* Memory the turbo stage may use when the workspace is too small for it: set only by esp_sdr_dl_crnti_from_capture()
  * for its own capture, which is dead once the soft bits are gathered. */
@@ -1089,6 +1150,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	memcpy(wb, input, sizeof(*wb) * outlen);
 	memset(wb + outlen, 0, sizeof(*wb) * 16);
 	pusch_arena_rewind(after_control);
+	const bool combined = crnti_harq_combine(info, rnti, wb, outlen);
 
 	/* D: turbo decode in the workspace ahead of the soft buffer */
 	struct pusch_workspace turbo_ws = {.data = ws, .capacity = workspace_size - wb_bytes};
@@ -1100,6 +1162,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	ret = block ? crnti_turbo(wb, K, block, grid16) : -ENOMEM;
 	if (ret == 1) memcpy(out, block, info->tbs / 8U);
 	(void)pusch_arena_exchange(saved);
+	crnti_harq_done(info, rnti, wb, outlen, combined, ret);	/* the turbo stage leaves wb as it was */
 	return ret < 0 ? ret : ret ? info->tbs / 8 : -EBADMSG;
 }
 

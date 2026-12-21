@@ -54,6 +54,13 @@
  * RFPLL block 0x62: VCO capacitor code cap[7:0] in r1, cap[8] in r2 bit 6; r12 bits 3:2 nonzero when unlocked. */
 #define S31_I2C_SDM           0x63U
 #define S31_I2C_RFPLL         0x62U
+/* Baseband RC low-pass (regi2c host 1, block 0x67): r12/r13 the TX I/Q codes, r4/r5 the RX ones, bits 5:0, larger is
+ * narrower (mapped by ChipCell, github.com/whstudio123/ChipCell docs/esp32s31-rc-filter.md). In the 20 MHz mode the
+ * TX -3 dB width runs from ~39 MHz at code 0 to ~12 MHz at 60. */
+#define S31_I2C_BBLPF         0x67U
+#define S31_I2C_BBLPF_HOST    1U
+#define S31_BBLPF_TX_I        12U
+#define S31_BBLPF_CODE_M      0x3fU
 #define S31_SDM_REF_HZ        30000000ULL
 #define S31_SDM_FRAC_BITS     19U
 #define S31_VCO_CAPS          512U

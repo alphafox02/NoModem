@@ -486,9 +486,15 @@ static esp_err_t radio_up(void)
 		ESP_LOGE(TAG, "radio init failed (%d)", ret);
 		return ESP_FAIL;
 	}
-	/* Every filter wide open: the PHY's own settings are narrower than the LTE carrier. */
+	/* Every receive filter wide open: the PHY's own settings are narrower than the LTE carrier. */
 	ret = esp_sdr_rx_set_lpf(0);
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The S31's TX RC code 56 (~12.8 MHz at -3 dB) still passes a 50-PRB uplink whole (no SNR change against its
+	 * calibrated code, 29 or ~21 MHz, over 27 lab boots) and keeps less of what lies outside the channel. */
+	if (ret == 0) ret = esp_sdr_tx_set_lpf(56, 56);
+#else
 	if (ret == 0) ret = esp_sdr_tx_set_lpf(0, 0);
+#endif
 	if (ret != 0) {
 		ESP_LOGE(TAG, "radio filters failed (%d)", ret);
 		return ESP_FAIL;

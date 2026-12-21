@@ -19,7 +19,8 @@ extern "C" {
 /** Transmit power step 0 (weakest) to 17 for the next transmission (vendor TX power ladder). 0 or -EINVAL. */
 int esp_sdr_tx_set_gain(int index);
 
-/** TX baseband low-pass codes (experimental; larger is narrower), kept across retunes. 0 or -EINVAL. */
+/** TX baseband low-pass codes (experimental; larger is narrower), kept across retunes; ESP_SDR_RX_LPF_AUTO keeps
+ * the calibrated one. The S31: the I and Q RC codes, applied from the next TX bring-up. 0 or -EINVAL. */
 int esp_sdr_tx_set_lpf(int code_a, int code_b);
 
 /** @return DAC sample rate in Hz, or 0 if the DAC cannot run at @p rate. */

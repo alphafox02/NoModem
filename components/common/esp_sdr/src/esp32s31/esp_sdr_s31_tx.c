@@ -26,12 +26,14 @@
 #include <string.h>
 
 #include "esp_phy_cert_test.h"
+#include "esp_private/regi2c_ctrl.h"
 #include "esp_rom_sys.h"
 #include "soc/hp_system_reg.h"
 #include "soc/soc.h"
 
 #include "s31_priv.h"
 
+#include <esp_sdr/esp_sdr_rx.h>
 #include <esp_sdr/esp_sdr_tx.h>
 
 #define ESP_SDR_TX_BANK_COUNT 3U
@@ -109,6 +111,35 @@ static inline uint32_t reg_rd(uint32_t addr)
 static inline void fence(void)
 {
 	__asm__ volatile("fence rw,rw" ::: "memory");
+}
+
+/* The TX RC low-pass codes (I, Q). want: the code to force + 1, 0 for the calibrated one; saved: the calibrated
+ * code (bits 5:0) while ours is in, S31_BBLPF_FORCED set. One small zeroed block: internal RAM is that tight. */
+#define S31_BBLPF_FORCED 0x80U
+static struct {
+	uint8_t want[2], saved[2];
+} tx_lpf;
+
+/* Force (or restore) the TX RC codes; the PHY's calibration rewrites them, so each TX bring-up applies them. */
+static void s31_tx_lpf_apply(void)
+{
+	for (unsigned int p = 0; p < 2; p++) {
+		const uint8_t reg = (uint8_t)(S31_BBLPF_TX_I + p);
+		const uint8_t now = regi2c_ctrl_read_reg(S31_I2C_BBLPF, S31_I2C_BBLPF_HOST, reg);
+		const uint8_t keep = (uint8_t)(now & ~S31_BBLPF_CODE_M);
+		if (!tx_lpf.want[p]) {
+			if (tx_lpf.saved[p] & S31_BBLPF_FORCED) {
+				regi2c_ctrl_write_reg(S31_I2C_BBLPF, S31_I2C_BBLPF_HOST, reg,
+						      (uint8_t)(keep | (tx_lpf.saved[p] & S31_BBLPF_CODE_M)));
+			}
+			tx_lpf.saved[p] = 0;
+			continue;
+		}
+		if (!(tx_lpf.saved[p] & S31_BBLPF_FORCED)) {
+			tx_lpf.saved[p] = (uint8_t)(S31_BBLPF_FORCED | (now & S31_BBLPF_CODE_M));
+		}
+		regi2c_ctrl_write_reg(S31_I2C_BBLPF, S31_I2C_BBLPF_HOST, reg, (uint8_t)(keep | (tx_lpf.want[p] - 1U)));
+	}
 }
 
 static unsigned int tx_backoff_qdb(void)
@@ -222,6 +253,7 @@ static void s31_tx_front_end(void)
 	reg_wr(0x20100408U, (reg_rd(0x20100408U) & ~0x00fe0000U) | (tx_power_saved & 0x00fe0000U));
 	reg_wr(S31_TX_SOURCE, (reg_rd(S31_TX_SOURCE) & ~0x01e00000U) | (1U << 21));
 	REG_CLR_BIT(0x201070dcU, BIT(16));
+	s31_tx_lpf_apply();
 	s31_tx_mute();
 }
 
@@ -245,11 +277,15 @@ int esp_sdr_tx_set_gain(int index)
 	return 0;
 }
 
-/* No S31 baseband low-pass codes are known; the analog filter follows the channel width (the rate). Accepted. */
+/* code_a, code_b: the I and Q RC codes (S31_I2C_BBLPF), from the next TX bring-up on. */
 int esp_sdr_tx_set_lpf(int code_a, int code_b)
 {
-	(void)code_a;
-	(void)code_b;
+	if (code_a < ESP_SDR_RX_LPF_AUTO || code_a > (int)S31_BBLPF_CODE_M ||
+	    code_b < ESP_SDR_RX_LPF_AUTO || code_b > (int)S31_BBLPF_CODE_M) return -EINVAL;
+	sdr_mutex_lock(&s31_lock);
+	tx_lpf.want[0] = (uint8_t)(code_a + 1);
+	tx_lpf.want[1] = (uint8_t)(code_b + 1);
+	sdr_mutex_unlock(&s31_lock);
 	return 0;
 }
 

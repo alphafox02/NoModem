@@ -66,6 +66,7 @@ int lte20_rx_sync(struct lte20_cell *cell)
 	ret = -ENOMSG;
 	if (anchor == 0U) goto out;
 	cell->cfo_hz = esp_sdr_dl_get_cfo();
+	struct esp_sdr_mib unusable = {0};	/* settings the 20 MHz path cannot use, until a second decode repeats them */
 	for (unsigned attempt = 0; attempt < 8; attempt++) {
 		const uint64_t earliest = sdr_cycles64() + 2U * LTE20_SF_CYCLES;
 		const uint64_t frames = (earliest - anchor + 10U * LTE20_SF_CYCLES - 1U) / (10U * LTE20_SF_CYCLES);
@@ -86,8 +87,12 @@ int lte20_rx_sync(struct lte20_cell *cell)
 		/* Extended PHICH duration: lte20_control() reads the PHICH from symbol 0 only. */
 		if (mib.nprb != LTE20_NPRB || mib.ports != 2 || mib.phich_ext ||
 		    lte_regs_make(LTE20_PCI, LTE20_NPRB, mib.phich_res, false, &l20_regs) != 0) {
-			ret = -ENOTSUP;
-			goto out;
+			if (esp_sdr_mib_same_cell(&unusable, &mib)) {
+				ret = -ENOTSUP;
+				goto out;
+			}
+			unusable = mib;
+			continue;
 		}
 		cell->ref_cycle = expected + (uint64_t)(int64_t)llround((start - nominal) * cycles_per_sample);
 		cell->ref_sf = 0;

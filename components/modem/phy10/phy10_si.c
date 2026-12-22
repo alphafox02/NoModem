@@ -65,6 +65,7 @@ static int find_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *bu
 		}
 	}
 	if (!anchor) return -ENOMSG;
+	struct esp_sdr_mib unusable = {0};	/* settings this build cannot use, until a second decode repeats them */
 	for (unsigned attempt = 0; attempt < 8; attempt++) {
 		uint64_t expected = anchor + next_subframe(anchor, 10, 0) * (uint64_t)cycles_per_subframe;
 		int start;
@@ -78,7 +79,11 @@ static int find_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *bu
 		info->cfo = esp_sdr_dl_get_cfo();	/* before a SIB1 fallback's own sync overwrites it */
 		struct esp_sdr_mib mib;
 		if (esp_sdr_mib_decode(burst->words, burst->count, start, &mib) != 1) continue;
-		if (mib.nprb != 50 || (mib.ports != 1 && mib.ports != 2) || mib.phich_ext || mib.phich_res != 2) return -ENOTSUP;
+		if (mib.nprb != 50 || (mib.ports != 1 && mib.ports != 2) || mib.phich_ext || mib.phich_res != 2) {
+			if (esp_sdr_mib_same_cell(&unusable, &mib)) return -ENOTSUP;
+			unusable = mib;
+			continue;
+		}
 		esp_sdr_dl_set_ports(mib.ports);
 		if (esp_sdr_cell_regs_build(esp_sdr_dl_get_pci(), mib.phich_res, mib.phich_ext) != 0) return -ENOMEM;
 		info->frame_start = expected;

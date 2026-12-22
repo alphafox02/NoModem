@@ -129,6 +129,14 @@ int esp_sdr_rar_parse_with_backoff(const uint8_t *pdu, size_t len, struct esp_sd
 				   size_t capacity, unsigned *backoff_ms);
 struct esp_sdr_mib { int ok, nprb, phich_ext, phich_res, sfn, ports; };
 int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
+/* Whether two decoded MIBs give the same cell settings, the SFN aside. The MIB's 16-bit CRC, tried at four frame
+ * offsets and three port masks, passes on noise about once in 5000 decodes: a MIB that rules a cell out is believed
+ * only when a second decode repeats it. */
+static inline bool esp_sdr_mib_same_cell(const struct esp_sdr_mib *a, const struct esp_sdr_mib *b)
+{
+	return a->ok && b->ok && a->nprb == b->nprb && a->ports == b->ports && a->phich_ext == b->phich_ext &&
+	       a->phich_res == b->phich_res;
+}
 struct esp_sdr_sib1_cell {
 	int mcc, mnc, mnc_digits, nplmn, barred;
 	unsigned si_period_frames, si_window_ms, si_value_tag, band;

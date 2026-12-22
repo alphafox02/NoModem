@@ -683,7 +683,13 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		if (setup->retime && ue->ul_grant_cp_drift) {
 			/* What the crystal setting leaves of the clock's drift: follow the last grant's CP lock, bounded steps. */
 			int step = CLAMP(ue->ul_grant_cp_drift, -8, 8);
-			setup->msg4_cycle += (int64_t)lround(step * LTE_DL_CYCLES_PER_SAMPLE);
+			const int64_t moved = lround(step * LTE_DL_CYCLES_PER_SAMPLE);
+			setup->msg4_cycle += (uint64_t)moved;
+#if CONFIG_IDF_TARGET_ESP32S31
+			/* The S31's lock moves are its capture skew, not drift (rach_dl_session): the uplink stays on the
+			 * RACH's timing, which the eNodeB never corrects (TA CEs are only ACKed). */
+			setup->rx_skew += moved;
+#endif
 			ue->ul_grant_cp_drift -= step;
 		}
 		uint64_t expected = setup->msg4_cycle + (uint64_t)delta * cycles_per_subframe;	/* hold links pass 17.9 s */

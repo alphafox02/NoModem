@@ -668,7 +668,10 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 				      struct rach_dl_state *dl, unsigned end, bool stop_on_nas,
 				      const uint8_t *msg4, size_t length)
 {
-	unsigned retry = 0, last_capture = 0;
+	unsigned retry = 0;
+#if !CONFIG_IDF_TARGET_ESP32S31
+	unsigned last_capture = 0;
+#endif
 	struct s3_lte_up *up = s3_softsim_udp();
 	for (;;) {
 		/* A packet lost to RLC for good, or the knocks used up: only a new link repairs that. */
@@ -715,7 +718,9 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		const bool hold = !reconf && s3_lte_up_hold(up, delta, rach_next_query(ue));
 		if (stop_on_nas && dl->rx.pdus && !hold) return true;
 		/* A failed block repeats 8 subframes later; in a session use a 5 ms grid (8 captures meet every phase of a
-		 * 5-copy train). */
+		 * 5-copy train). The S31 looks at the next subframe it can instead: srsRAN sends a block at most
+		 * max_harq_tx times (4 in its rr.conf, the downlink's limit too), and a 5 ms grid misses every copy of
+		 * one 4-copy train in five. Its decode of an empty subframe (~1 ms) keeps up with a capture every 3 ms. */
 		const bool on = rach_session_on(ue);
 		bool quiet = false;	/* A pinned look or a look of the window */
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -746,8 +751,10 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		} else if (rach_window(delta)) {
 			delta = rach_catch_step(delta);
 			quiet = true;
+#if !CONFIG_IDF_TARGET_ESP32S31
 		} else if (on && last_capture && delta > last_capture) {
 			delta = last_capture + (delta - last_capture + 4U) / 5U * 5U;
+#endif
 		}
 		retry = 0;
 		const unsigned stop = rach_session_end(ue, end);
@@ -818,7 +825,9 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 					      &observed) : -ETIME;
 		if (ret != 0) continue;
 		pin.seen[delta & 7U] = (uint16_t)delta;
+#if !CONFIG_IDF_TARGET_ESP32S31
 		last_capture = delta;
+#endif
 		int nominal = rach_fft_start(expected, observed);
 		bool locked = false;
 		int start = esp_sdr_dl_refine_cp_status(burst.words, (int)burst.count, nominal,
@@ -831,10 +840,8 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		unsigned sf = (setup->msg4_subframe + delta) % 10U;
 		if (locked && ue->raster.left) rach_track_cfo(ue, &burst, start, sf);
 		struct esp_sdr_dl_assignment info;
-		if (on) {
-			session.copy_at = (uint16_t)delta;
-			esp_sdr_dl_crnti_set_skip(rach_dl_copy);
-		}
+		session.copy_at = (uint16_t)delta;
+		esp_sdr_dl_crnti_set_skip(rach_dl_copy);
 #if CONFIG_IDF_TARGET_ESP32S31
 		const bool exact = !esp_sdr_dl_crnti_get_fast();
 #else
@@ -844,7 +851,7 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		int len = esp_sdr_dl_crnti_from_capture(burst.words, (int)burst.count, start, sf,
 							setup->rar->temp_crnti, dl->tb, sizeof(dl->tb), &info);
 		if (exact) esp_sdr_dl_crnti_set_fast(0);
-		if (on) esp_sdr_dl_crnti_set_skip(NULL);
+		esp_sdr_dl_crnti_set_skip(NULL);
 		if (len == -EALREADY) continue;	/* a HARQ copy of a block already decoded */
 		if (info.format == 0) continue;	/* no DCI for us (or no control region) */
 		ue->attempt.alive = (uint16_t)MIN(delta, UINT16_MAX);
@@ -868,11 +875,11 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 				ue->g1.hole_at = (uint16_t)MIN(delta, up->query_end + (unsigned)(S3_LTE_UP_HOLE_CAP_MS -
 											     S3_LTE_UP_HOLE_MS));
 			}
-			if (on) {
-				session.copy[session.copy_next++ % ARRAY_SIZE(session.copy)] =
-					(__typeof__(session.copy[0])){.delta = (uint16_t)delta, .tbs = info.tbs,
-								      .pid = info.harq_pid, .ndi = info.ndi};
-			}
+			/* Before the session too: during the attach, decoding each copy again (~8 ms a look) held the loop on
+			 * one block's HARQ phase, and srsRAN's next block, often one subframe later, went by unseen. */
+			session.copy[session.copy_next++ % ARRAY_SIZE(session.copy)] =
+				(__typeof__(session.copy[0])){.delta = (uint16_t)delta, .tbs = info.tbs,
+							      .pid = info.harq_pid, .ndi = info.ndi};
 			/* A TA-CE-only block re-phases the predictor. */
 			if (setup->ta_on && demux == 0 && r.ta >= 0 && info.tbs <= 88) {
 				s3_lte_ta_sighted(&setup->ta, delta, true);

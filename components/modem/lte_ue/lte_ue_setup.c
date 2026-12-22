@@ -57,6 +57,16 @@ static bool setup_grant_has_tb(const struct esp_sdr_ul_grant *grant)
 	return s3_lte_srb1_grant_has_tb(grant->mcs, grant->cqi, width);
 }
 
+/* Where srsRAN's next new DCI on a grant's process is due, the grant decoded delta subframes after Msg4. A
+ * retransmission DCI (I_MCS 29-31: the RV of the 2nd, 3rd or 4th of maxHARQ-Tx 4 tries, RVs in the order 0 2 3 1)
+ * comes 24, 16 or 8 subframes before it; any other DCI is on the cycle itself. */
+static uint16_t setup_regrant_phase(unsigned delta, const struct esp_sdr_ul_grant *grant)
+{
+	static const uint8_t ahead[3] = {8, 24, 16};	/* I_MCS 29 (RV 1), 30 (RV 2), 31 (RV 3) */
+	if (grant->mcs < 29 || !setup_grant_has_tb(grant)) return (uint16_t)delta;
+	return (uint16_t)(delta + ahead[grant->mcs - 29U]);
+}
+
 static int setup_live_rb(const struct esp_sdr_ul_grant *predicted, const struct esp_sdr_ul_grant *live,
 			 int staged_rb)
 {
@@ -331,6 +341,7 @@ static bool setup_scan_grant(struct rach_setup_uplink *setup, unsigned delta,
 	if (setup_grant_has_tb(found)) {
 		s3_lte_srb1_grant(&setup->tx, (delta + 4U) % S3_LTE_FDD_UL_HARQ_PROCESSES, found->ndi);
 	}
+	setup->regrant_phase = setup_regrant_phase(delta, found);
 	if (!setup_grant_supported(found)) return false;
 	ta_ack_alive(setup, delta);
 	*grant = *found;
@@ -375,6 +386,15 @@ static SDR_NOINLINE bool rach_scan_setup_seed(struct lte_ue *ue, struct rach_set
 	return false;
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+/* The first subframe from `from` on srsRAN's re-grant cycle through phase. */
+static unsigned setup_next_regrant(unsigned phase, unsigned from)
+{
+	if (phase >= from) return phase;
+	return phase + (from - phase + setup_regrant_period - 1U) / setup_regrant_period * setup_regrant_period;
+}
+#endif
+
 /* The SR answer comes 1-8 subframes after the SR: the first five are captured back to back and decoded
  * newest first; the rest is scanned singly. */
 bool rach_find_setup_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, unsigned first, unsigned end,
@@ -414,11 +434,11 @@ bool rach_find_setup_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, un
 #if CONFIG_IDF_TARGET_ESP32S31
 	/* While a BSR still shows data, srsRAN re-grants on one HARQ process after maxHARQ-Tx (4) failed tries: a new
 	 * DCI every 32 subframes from the last one. The sparse scan below decodes about one subframe in three and
-	 * often misses that single grant, so look at the predicted subframes first. */
-	if (!found && setup->last_grant != 0U) {
-		unsigned at = setup->last_grant;
-		if (at < delta) at += (delta - at + setup_regrant_period - 1U) / setup_regrant_period * setup_regrant_period;
-		for (; !found && at <= end; at += setup_regrant_period) {
+	 * often misses that single grant, so look at the predicted subframes first. A retransmission DCI decoded on the
+	 * way (above, or here) moves the prediction to its own cycle's next new DCI. */
+	if (!found && setup->regrant_phase != 0U) {
+		for (unsigned at = setup_next_regrant(setup->regrant_phase, delta); !found && at <= end;
+		     at = setup_next_regrant(setup->regrant_phase, at + 1U)) {
 			struct ul_grant_capture capture;
 			struct ul_grant_decode result;
 			if (!rach_capture_ul_at(setup->msg4_cycle, at, false, &capture)) continue;
@@ -919,7 +939,10 @@ void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 				       (unsent != 0 && unsent + S3_LTE_FDD_UL_HARQ_PROCESSES == delta);
 		unsent = usable && tx != 0 ? delta : 0;
 		missed = usable || nar_sent ? 0 : missed + 1;
-		if (found) setup->last_grant = (uint16_t)delta;
+		if (found) {
+			setup->last_grant = (uint16_t)delta;
+			setup->regrant_phase = setup_regrant_phase(delta, &decoded.grant);
+		}
 		silent = !found && nar_phich == setup_nar_phich_unread ? silent + 1U : 0U;
 		/* The scheduler often moves the C-RNTI to another process: rescan after the first unexplained miss (covers
 		 * every residue in ~24 subframes), else fall back; before the first send stay on the process. */

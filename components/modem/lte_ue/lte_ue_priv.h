@@ -204,6 +204,8 @@ struct rach_setup_uplink {
 	uint8_t step;		/* The send loop's row distance: 8 (HARQ) or raster_ms */
 	/* Subframes after Msg4: the PUSCH carrying the PDU's last RLC SN, the last PUSCH, the last UL grant decoded. */
 	uint16_t sn_done_tx, last_tx, last_grant;
+	/* Subframes after Msg4: where srsRAN's next new DCI on the last decoded grant's process is due. */
+	uint16_t regrant_phase;
 	/* TA-CE ACK on PUSCH (rach_dl_session seeds it; ta_ack_aim asks it per row). */
 	bool ta_on;
 	/* A DRB STATUS or resend loop while the answer is pending never stays open for a target. */

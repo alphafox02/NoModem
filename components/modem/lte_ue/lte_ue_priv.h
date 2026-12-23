@@ -178,6 +178,12 @@ struct rach_setup_uplink {
 	/* S31: cycles msg4_cycle runs ahead of the uplink's time base (rach_ul_base): the session's first realignment to
 	 * the downlink, which the RACH's timing advance already covers on the uplink. 0 on the S3. */
 	int64_t rx_skew;
+#if CONFIG_IDF_TARGET_ESP32S31
+	/* The session's CP lock moves the uplink at drift's pace (rach_ul_follow): the last capture, the cycles the
+	 * uplink may still move, and the lock's moves it has yet to follow. */
+	uint64_t follow_at;
+	int64_t follow_budget, follow_owed;
+#endif
 	unsigned msg4_subframe;
 	unsigned limit;		/* Last grant subframe after Msg4 of a send loop. */
 	bool retime;		/* Re-anchor msg4_cycle on each grant's CP lock (late sends). */

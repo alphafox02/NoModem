@@ -14,6 +14,39 @@ struct rach_session session;
 static bool hold_poll;
 enum { dl_hold_poll_ms = 20 };
 
+#if CONFIG_IDF_TARGET_ESP32S31
+/* The session's CP lock on the S31 sees the clock's drift against the eNodeB (~0.3 ppm here), a sample or two of
+ * jitter, and jumps of microseconds when its receive path re-times. The uplink follows the drift only: what the lock
+ * moved, the uplink takes at up to 2 ppm (jitter cancels there); a lag past 1.5 us is a jump and stays on the
+ * downlink. The eNodeB's TA commands cannot pull the uplink back: srsRAN measures them on the grants the board leaves
+ * empty too. */
+enum {
+	ul_follow_ppm_div = 500000,		/* 2 ppm */
+	ul_follow_cap = 1 * cycles_per_us,	/* at most 1 us banked */
+	ul_follow_jump = 3 * cycles_per_us / 2,
+};
+
+/* The part of a lock step of the capture at cycle at the uplink follows. */
+static int64_t rach_ul_follow(struct rach_setup_uplink *setup, uint64_t at, int64_t step)
+{
+	if (setup->follow_at && at > setup->follow_at) {
+		setup->follow_budget = MIN(setup->follow_budget + (int64_t)((at - setup->follow_at) / ul_follow_ppm_div),
+					   (int64_t)ul_follow_cap);
+	}
+	if (at > setup->follow_at) setup->follow_at = at;
+	setup->follow_owed += step;
+	int64_t ul = 0;
+	if (setup->follow_owed > ul_follow_jump || setup->follow_owed < -(int64_t)ul_follow_jump) {
+		setup->follow_owed = 0;
+	} else {
+		ul = CLAMP(setup->follow_owed, -setup->follow_budget, setup->follow_budget);
+		setup->follow_owed -= ul;
+		setup->follow_budget -= ul < 0 ? -ul : ul;
+	}
+	return ul;
+}
+#endif
+
 static unsigned rach_after_msg4(uint64_t msg4_cycle)
 {
 	return (unsigned)((sdr_cycles64() - msg4_cycle) / cycles_per_subframe);
@@ -836,6 +869,9 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			int32_t step = (int32_t)lround(CLAMP(start - nominal, -16, 16) *
 						       LTE_DL_CYCLES_PER_SAMPLE);
 			setup->msg4_cycle += step;
+#if CONFIG_IDF_TARGET_ESP32S31
+			setup->rx_skew += step - rach_ul_follow(setup, expected, step);
+#endif
 		}
 		unsigned sf = (setup->msg4_subframe + delta) % 10U;
 		if (locked && ue->raster.left) rach_track_cfo(ue, &burst, start, sf);
@@ -1221,6 +1257,11 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 	setup->rx_skew += realign;
 #endif
 	ue->ul_grant_cp_drift = 0;
+#if CONFIG_IDF_TARGET_ESP32S31
+	setup->follow_at = 0;
+	setup->follow_budget = 0;
+	setup->follow_owed = 0;
+#endif
 	unsigned end = S3_LTE_WINDOW_MAX, replies = 0;
 	while (rach_dl_listen(ue, setup, dl, end, replies < dl_replies, msg4, length)) {
 		struct s3_lte_nas_dl msg = {0};

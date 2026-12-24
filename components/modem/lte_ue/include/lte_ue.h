@@ -76,7 +76,7 @@ struct lte_ue_config {
 	void *trace_arg;			/* given back to trace */
 };
 
-/* A crystal setting of 0 is auto: the value apps/cell_scan measured and stored on the board (components/common/board_xtal);
+/* A crystal setting of 0 is auto: the value apps/cell_scan measured and stored on the board (components/board_xtal);
  * lte_ue_board_xtal_ppb() gives it, or fallback when none is stored. */
 #if CONFIG_LTE_BOARD_XTAL_PPB == 0 || (defined(CONFIG_MHZ20_XTAL_PPB) && CONFIG_MHZ20_XTAL_PPB == 0)
 #define LTE_UE_XTAL_AUTO 1
@@ -98,7 +98,7 @@ struct lte_ue_sim {
 /* A tower. Uplink frequency from the band (band 1: downlink - 190 MHz). */
 struct lte_ue_tower {
 	uint32_t dl_khz;	/* downlink frequency in kHz, e.g. 2140000 */
-	uint16_t pci;		/* cell number (physical cell id) 0..503: only that cell; above: found on the chip */
+	uint16_t pci;		/* cell number (physical cell id) */
 	uint8_t bandwidth_mhz;	/* channel width in MHz, e.g. 10 */
 };
 
@@ -130,7 +130,8 @@ const char *lte_ue_err_text(lte_ue_err_t err);
 
 /*
  * lte_ue_hold: a held link carrying IPv4 packets each way (lte_netif puts lwIP on top).
- * Signs in, then keeps the link until keep says no, a packet is lost for good or the tower is gone. Blocks on the radio task; callbacks run there between radio passes: keep them
+ * Signs in, then keeps the link up to LTE_UE_HOLD_PACKETS uplink packets, until about 60 s after Msg4
+ * (S3_LTE_HOLD_END_MS) or lost. Blocks on the radio task; callbacks run there between radio passes: keep them
  * short and never block.
  *  - up: the bearer is up: our IPv4 address and DNS server (once per try that reaches a bearer).
  *  - next_ul: copy the next uplink packet into buf (at most capacity) and return its length, 0 none.
@@ -140,6 +141,7 @@ const char *lte_ue_err_text(lte_ue_err_t err);
 enum {
 	/* largest uplink IPv4 packet: two in flight must fit the resend record (40 AMD PDUs, 8-bit offsets) */
 	LTE_UE_HOLD_MTU = 80,
+	LTE_UE_HOLD_PACKETS = 20,	/* uplink packets per link (the session record) */
 };
 
 struct lte_ue_hold {

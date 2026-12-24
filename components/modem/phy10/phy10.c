@@ -37,12 +37,6 @@ int rach_tune(struct lte_ue *ue, const char *phase, uint32_t mhz)
 	return ret;
 }
 
-void rach_sleep_to(uint64_t at)
-{
-	const int64_t wait_us = (int64_t)(at - sdr_cycles64()) / cycles_per_us;
-	if (wait_us > 5000) sdr_sleep_us((int32_t)(wait_us - 3500));
-}
-
 int rach_receive_msg4(const struct rar_capture *rar, unsigned delta, size_t words,
 			     struct rar_capture *candidate)
 {
@@ -51,7 +45,6 @@ int rach_receive_msg4(const struct rar_capture *rar, unsigned delta, size_t word
 	uint64_t when = candidate->cycle - msg4_capture_lead_us * cycles_per_us;
 	uint64_t observed;
 	if (sdr_cycles64() >= when) return -ETIME;
-	rach_sleep_to(when);
 	int ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, words, &candidate->burst,
 					when, 6000, &observed);
 	if (ret == 0) candidate->start = rach_fft_start(candidate->cycle, observed);
@@ -82,7 +75,9 @@ bool rach_capture_ul_at(uint64_t msg4_cycle, unsigned delta, bool short_capture,
 	uint64_t at = rach_ul_capture_at(expected, short_capture);
 	unsigned words = short_capture ? ul_grant_short_words : ul_grant_words;
 	if (sdr_cycles64() >= at) return false;
-	rach_sleep_to(at);
+	/* esp_sdr_rx_capture_at refuses a start more than 10 ms ahead: sleep first. */
+	int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / cycles_per_us;
+	if (wait_us > 8000) sdr_sleep_us((int32_t)(wait_us - 3500));
 	if (sdr_cycles64() >= at) return false;
 
 	struct esp_sdr_rx_burst burst;

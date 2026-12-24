@@ -7,6 +7,14 @@
 
 #include "sdkconfig.h"
 
+/* The cell PCI the sign-in decoders assume: a fixed-cell build takes it from menuconfig; an any-cell
+ * receive build (apps/cell_scan) uses -1 and calls esp_sdr_dl_set_pci() at runtime. */
+#if CONFIG_LTE_PHY_ANY_CELL
+#define ESP_SDR_DL_PCI (-1)
+#else
+#define ESP_SDR_DL_PCI CONFIG_LTE_CELL_PCI
+#endif
+
 /* RIV -> (rb_start, l_crbs) for n_rb PRBs, 36.213 7.1.6.3 (allocation type 2); -1 when not an allocation. */
 static inline int riv_to_rb(uint32_t riv, uint32_t n_rb, uint32_t *rb_start, uint32_t *l_crbs)
 {
@@ -75,6 +83,11 @@ int esp_sdr_rar_from_ra_capture(const uint32_t *words, int n, int start, int sub
  * CRC-valid PDU, or -errno; *grant_cce: the DCI's first CCE, -1 if none. */
 int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
 			      uint8_t *out, size_t out_size, int *grant_cce);
+#if CONFIG_IDF_TARGET_ESP32S31
+/* Decode one Msg4 candidate while the other segments of the RX span are still live. */
+int esp_sdr_msg4_from_span_segment(const uint32_t *words, int n, int start, int subframe, uint16_t rnti,
+				   uint8_t *out, size_t out_size, int *grant_cce);
+#endif
 #define ESP_SDR_MSG3_CCCH_BYTES 6U
 void esp_sdr_msg3_request(uint8_t ccch[ESP_SDR_MSG3_CCCH_BYTES], const uint8_t random_id[5]);
 /* Msg3 MAC PDU of tbs_bytes for the UL-CCCH request ccch (NULL: the fixture); ccch[0] 0x3B is the knock (C-RNTI
@@ -176,7 +189,7 @@ int esp_sdr_dl_refine_cp_tracked(const uint32_t *words, int n, int nominal, int 
 /* C-RNTI downlink after RRC setup (the cell's PCI, 50 PRB, 2 CRS ports, FDD): DCI 1A and DCI 2 search, then the
  * single-codeword PDSCH (2-port transmit diversity, or rank-1 TPMI 0..3 for DCI 2 precoding 1..4). Allocation
  * types 0, 1 and localized 2; QPSK and 16QAM; one code block; no soft combining. */
-enum esp_sdr_dl_format { ESP_SDR_DL_DCI_1A = 1, ESP_SDR_DL_DCI_2 = 2 };
+enum esp_sdr_dl_format { ESP_SDR_DL_DCI_1A = 1, ESP_SDR_DL_DCI_2 = 2, ESP_SDR_DL_DCI_1 = 3 };
 struct esp_sdr_dl_assignment {
 	uint64_t prb_mask;   /* bit n = PRB n */
 	uint16_t tbs;        /* transport block bits, without the CRC */

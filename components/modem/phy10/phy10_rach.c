@@ -40,68 +40,111 @@ static bool rach_fast_sync(struct lte_ue *ue, int64_t *frame_cycle, int *step)
 	return *step >= -fast_step_max && *step <= fast_step_max;
 }
 
-/* The CFO in force, which a new estimate must be near (a wrong 2 kHz branch falls outside the window). */
+/* The last try's CFO, the reference a single MIB estimate is checked against (a wrong 2 kHz branch falls
+ * outside the window). */
 static float cfo_reference;
-enum { prerach_cfo_window_hz = 300 };
-/* The PRACH timing was calibrated on an anchor this old, without the crystal's drift: that drift stays in. */
+static bool cfo_referenced;
+enum { prerach_cfo_window_hz = 300, prerach_anchor_age_ms = 1000 };
+/* The cycle counter drifts by xtal_ppb x the anchor's age; the calibrated PRACH timing assumes an anchor this old,
+ * so the PRACH moves its anchor to the same age. */
 enum { prerach_calibrated_age_us = 275000 };
 
-/* The downlink's CFO and, from the crystal error in it, the uplink's. */
-static void rach_set_cfo(struct rach_options *options, float cfo)
+/* Cycles the anchor captured at `from` has drifted by at `to`, minus the calibrated anchor's drift. */
+static int64_t prerach_drift(const struct lte_ue *ue, uint64_t from, uint64_t to)
 {
-	cfo_reference = cfo;
-	/* The PLL takes whole kHz: the downlink CFO includes the DL LO's rest, the uplink LOs have their own (as
-	 * lte20_ul_cfo_hz); without them the uplink would move by up to ~800 Hz with the crystal setting. */
-	const float crystal = (cfo + (float)esp_sdr_lo_residual_at_hz(cell_dl_mhz)) * cell_ul_mhz / cell_dl_mhz;
-	esp_sdr_dl_set_cfo(cfo);
-	options->prach_cfo_hz = lroundf(crystal - (float)esp_sdr_lo_residual_at_hz(cell_prach_lo_mhz)) + cell_prach_tx_bias_hz;
-	options->msg3_cfo_hz = lroundf(crystal - (float)esp_sdr_lo_residual_at_hz(cell_ul_mhz)) + cell_pusch_tx_bias_hz;
+	const int64_t span = (int64_t)(to - from) - (int64_t)prerach_calibrated_age_us * cycles_per_us;
+	return (int64_t)llround((double)span * ue->config.xtal_ppb * 1e-9);
 }
 
-void rach_track_cfo(struct lte_ue *ue, const struct esp_sdr_rx_burst *burst, int start, unsigned sf)
+/* One sync: the SI read's anchor and CFO, when the CFO is within 300 Hz of the last 3-sync median. Not on a knock;
+ * once per SI read. */
+static bool rach_one_sync(struct lte_ue *ue, const struct rach_options *options, bool track)
 {
-	const float was = esp_sdr_dl_get_cfo();
-	float coh, step = 0;
-	if (esp_sdr_dl_track_cfo(burst->words, (int)burst->count, start, (int)sf, &coh) == 0 && coh >= 0.7f) {
-		step = esp_sdr_dl_get_cfo() - was;
-	}
-	/* Smoothed; a wrong 2 kHz branch or an empty subframe moves nothing. */
-	rach_set_cfo(ue->knock.options, fabsf(step) <= (float)prerach_cfo_window_hz ? was + 0.25f * step : was);
-}
-
-/* A knock's full sync, one capture whose CFO is near the session's. */
-static int rach_knock_sync(struct lte_ue *ue, struct rach_options *options, int64_t *frame_cycle)
-{
-	for (unsigned attempt = 0; attempt < 8U; attempt++) {
-		struct esp_sdr_rx_burst burst;
-		uint64_t observed;
-		const int ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, &burst, 0, 0, &observed);
-		if (ret != 0) return ret;
-		int sf, start;
-		float confidence;
-		if (esp_sdr_dl_sync(burst.words, burst.count, &start, &sf, &confidence, NULL) != 0 || confidence < 0.80f ||
-		    fabsf(esp_sdr_dl_get_cfo() - cfo_reference) > prerach_cfo_window_hz) continue;
-		rach_set_cfo(options, esp_sdr_dl_get_cfo());
-		*frame_cycle = (int64_t)observed + (int64_t)(start * LTE_DL_CYCLES_PER_SAMPLE) - sf * cycles_per_subframe;
-		return 0;
-	}
-	lte_print(ue, "rar_catch: DL sync or CFO tracking incomplete");
-	return -ENOMSG;
+	struct s3_lte_prerach *p = &s3_lte_prerach;
+	const bool anchor = p->anchor;
+	p->anchor = false;
+	/* An abort retry always takes the full 3-sync path. */
+	if (ue->abort_run.retries) return false;
+	if (!anchor || ue->knock.trying || !options->frame_start) return false;
+	if ((sdr_cycles64() - p->mib_cap) / cycles_per_subframe > prerach_anchor_age_ms) return false;
+	if (!track) return true;
+	return !cfo_referenced || fabsf(p->mib_cfo - cfo_reference) <= prerach_cfo_window_hz;
 }
 
 int rach_find_occasion(struct lte_ue *ue, struct rach_options *options, uint64_t *prach_cycle)
 {
 	int ret = rach_tune(ue, "DL", cell_dl_mhz);
-	int64_t frame_cycle = (int64_t)options->frame_start;	/* the MIB's anchor, just read; a knock syncs anew */
-	int step = 0;
-	if (ret == 0 && ue->knock.trying) {
-		ue->knock.fast = ue->knock.fast && rach_fast_sync(ue, &frame_cycle, &step);
-		if (!ue->knock.fast) ret = rach_knock_sync(ue, options, &frame_cycle);
-	}
 	if (ret != 0) return ret;
+
+	int64_t frame_cycle = 0;
+	int step = 0;
+	ue->knock.fast = ue->knock.fast && ue->knock.trying && rach_fast_sync(ue, &frame_cycle, &step);
+	bool track = !ue->knock.fast;
+	const bool one = rach_one_sync(ue, options, track);
+	float estimates[3];
+	/* A knock with a CFO reference takes one sync instead of three (saves ~0.4 s). */
+	const bool knock1 = track && ue->knock.trying && cfo_referenced;
+	unsigned count = 0, required = ue->knock.fast || one ? 0U : knock1 ? 1U : track ? ARRAY_SIZE(estimates) : 1U;
+	int subframe = -1, start = 0;
+	uint64_t synced_cycle = 0;
+	for (unsigned attempt = 0; attempt < (ue->knock.fast || one ? 0U : 8U); attempt++) {
+		struct esp_sdr_rx_burst burst;
+		uint64_t observed;
+		ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, &burst, 0, 0, &observed);
+		if (ret != 0) return ret;
+		int sf, sample;
+		float confidence;
+		if (esp_sdr_dl_sync(burst.words, burst.count, &sample, &sf, &confidence, NULL) != 0) continue;
+		float cfo = esp_sdr_dl_get_cfo();
+		if (sf < 0 || sf > 9 || confidence < 0.80f || fabsf(cfo) > (float)S3_LTE_SYNC_CFO_MAX_HZ) continue;
+		if (knock1 && fabsf(cfo - cfo_reference) > prerach_cfo_window_hz) continue;
+		start = sample;
+		subframe = sf;
+		synced_cycle = observed;
+		estimates[count++] = cfo;
+		if (count == required) break;
+	}
+	if (count != required) {
+		lte_print(ue, "rar_catch: DL sync or CFO tracking incomplete (%u/%u)", count, required);
+		return -ENOMSG;
+	}
+	float median = s3_lte_prerach.mib_cfo;
+	if (knock1) {
+		median = estimates[0];
+	} else if (track && !one) {
+		/* Three independent CRS estimates reject an occasional wrong 2 kHz branch. */
+		float low = MIN(estimates[0], MIN(estimates[1], estimates[2]));
+		float high = MAX(estimates[0], MAX(estimates[1], estimates[2]));
+		median = estimates[0] + estimates[1] + estimates[2] - low - high;
+	}
+	if (track) {
+		cfo_reference = median;
+		cfo_referenced = true;
+		/* The PLL takes whole kHz: the downlink CFO includes the DL LO's rest, the uplink LOs have their own (as
+		 * lte20_ul_cfo_hz); without them the uplink would move by up to ~800 Hz with the crystal setting. */
+		const float crystal = (median + (float)esp_sdr_lo_residual_at_hz(cell_dl_mhz)) * cell_ul_mhz / cell_dl_mhz;
+		esp_sdr_dl_set_cfo(median);
+		options->prach_cfo_hz = lroundf(crystal - (float)esp_sdr_lo_residual_at_hz(cell_prach_lo_mhz)) +
+					cell_prach_tx_bias_hz;
+		options->msg3_cfo_hz = lroundf(crystal - (float)esp_sdr_lo_residual_at_hz(cell_ul_mhz)) + cell_pusch_tx_bias_hz;
+	}
 	lte_print(ue, "lte: sync CFO=%d Hz", (int)esp_sdr_dl_get_cfo());
-	const long elapsed = lround((frame_cycle - (int64_t)options->frame_start) / (10.0 * cycles_per_subframe));
-	const unsigned sfn = (options->sfn + elapsed) & 1023U;
+	if (one) {
+		frame_cycle = (int64_t)options->frame_start;	/* the MIB sync's anchor */
+	} else if (!ue->knock.fast) {
+		frame_cycle = (int64_t)synced_cycle + (int64_t)(start * LTE_DL_CYCLES_PER_SAMPLE) -
+			      subframe * cycles_per_subframe;
+	}
+	unsigned sfn = 0;
+	if (!options->frame_start && prach_even_frames(options->common.prach_index)) {
+		lte_print(ue, "rach: PRACH configuration %u needs the frame number", options->common.prach_index);
+		return -EPROTO;
+	}
+	if (options->frame_start) {
+		long elapsed = lround((frame_cycle - (int64_t)options->frame_start) /
+				      (10.0 * cycles_per_subframe));
+		sfn = (options->sfn + elapsed) & 1023U;
+	}
 	uint64_t now = sdr_cycles64();
 	/* A knock takes the same lead as the first access (30 ms). */
 	const unsigned prep_ms = 30U;
@@ -112,8 +155,11 @@ int rach_find_occasion(struct lte_ue *ue, struct rach_options *options, uint64_t
 		if (!esp_sdr_prach_format0_opportunity(options->common.prach_index, sfn + slot / 10, sf)) continue;
 		options->prach_subframe = sf;
 		*prach_cycle = frame_cycle + slot * (uint64_t)cycles_per_subframe;
-		if (!ue->knock.fast) {	/* that one starts from the session's time base */
-			*prach_cycle -= (int64_t)prerach_calibrated_age_us * cycles_per_us * ue->config.xtal_ppb / 1000000000;
+		if (one) {
+			*prach_cycle += prerach_drift(ue, s3_lte_prerach.mib_cap, *prach_cycle);
+		} else if (!ue->knock.trying) {
+			/* The 3-sync fallback: its timing too at the calibrated age. */
+			*prach_cycle += prerach_drift(ue, synced_cycle, *prach_cycle);
 		}
 		return 0;
 	}
@@ -172,7 +218,6 @@ int rach_capture_response(struct lte_ue *ue, const struct rach_options *options,
 	/* A late PLL turnaround can eat part of the lead: keep the capture if the trigger still reaches symbol 0. */
 	if (before + 20U * cycles_per_us >= rar_cycle) return -ETIME;
 	if (before > at) at = before;
-	rach_sleep_to(at);
 	uint64_t observed;
 	size_t count = ESP_SDR_SAMPLES_MAX;
 	if (shorten) {
@@ -208,8 +253,9 @@ int rach_apply_system_info(struct lte_ue *ue, struct rach_options *options)
 	if (ret == 0) ret = s3_lte_read_system_info(ue, &info);
 	if (ret != 0) return ret;
 	/* Serving network id for K_ASME: the first (selected) PLMN of SIB1. */
-	if (s3_softsim_set_serving_plmn((unsigned)info.sib1.mcc, (unsigned)info.sib1.mnc, (unsigned)info.sib1.mnc_digits) != 0) {
-		return -EBADMSG;
+	if (info.sib1.mcc >= 0) {
+		(void)s3_softsim_set_serving_plmn((unsigned)info.sib1.mcc, (unsigned)info.sib1.mnc,
+						  (unsigned)info.sib1.mnc_digits);
 	}
 	const struct esp_sdr_sib2_rach *cfg = &info.rach;
 	/* Any root sequence and unrestricted zone; PRACH configurations 0-15 (format 0). */
@@ -221,6 +267,11 @@ int rach_apply_system_info(struct lte_ue *ue, struct rach_options *options)
 			  cfg->pusch_ref_nondefault, cfg->group_a_preambles, cfg->max_msg3_tx);
 		return -ENOTSUP;
 	}
+	if (options->prach_rb >= 0 && options->prach_rb != cfg->prach_rb) {
+		lte_print(ue, "rach_msg3: requested PRACH RB %ld differs from broadcast RB %u",
+			    options->prach_rb, cfg->prach_rb);
+		return -EINVAL;
+	}
 	options->rapid = MIN(options->rapid, (long)cfg->group_a_preambles - 1);
 	ret = phy10_prach_prepare(ue, cfg->root, cfg->zcz, (unsigned)options->rapid);
 	if (ret != 0) return ret;
@@ -228,6 +279,8 @@ int rach_apply_system_info(struct lte_ue *ue, struct rach_options *options)
 	options->prach_rb = cfg->prach_rb;
 	options->frame_start = info.frame_start;
 	options->sfn = info.sfn;
-	rach_set_cfo(options, info.cfo);
+	s3_lte_prerach.anchor = true;
+	s3_lte_prerach.mib_cap = info.sync_cycle;
+	s3_lte_prerach.mib_cfo = info.cfo;
 	return 0;
 }

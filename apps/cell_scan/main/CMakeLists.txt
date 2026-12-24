@@ -2,9 +2,15 @@ set(repo ${CMAKE_CURRENT_LIST_DIR}/../../..)
 
 # The console (app_main.c, on apps/lab_shell.c), the scan (scan.c) and the cell search (pss.c, sss.c, synth.c,
 # sib1.c and, for 5G, nr.c: plain C, also built on the PC); nr_scan.c: the 5G scan.
+# The S31's PSRAM (sdkconfig.defaults.esp32s31) is in the build only when a component asks for it: under
+# MINIMAL_BUILD its Kconfig (CONFIG_SPIRAM) is otherwise absent and the 16 MS/s receive ring cannot allocate.
+if(IDF_TARGET STREQUAL "esp32s31")
+  set(psram esp_psram)
+endif()
 idf_component_register(SRCS "app_main.c" "scan.c" "pss.c" "sss.c" "synth.c" "sib1.c" "nr.c" "nr_scan.c" "../../lab_shell.c"
                        INCLUDE_DIRS "." "../.."
-                       REQUIRES esp_sdr sdr_os lte_phy lte20 board_xtal esp_timer)
+                       REQUIRES esp_sdr sdr_os lte_phy lte20 board_xtal esp_timer
+                       PRIV_REQUIRES ${psram})
 # lte_phy_internal.h (the PHY worker's start) and srsRAN's headers (nr.c) are not in lte_phy's public include folder.
 target_include_directories(${COMPONENT_LIB} PRIVATE ${repo}/components/common/lte_phy ${repo}/third_party/srsran/include)
 set_source_files_properties(pss.c sss.c synth.c nr.c PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math")

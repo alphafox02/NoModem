@@ -41,17 +41,11 @@ int s3_lte_dl_mac_demux(const uint8_t *pdu, size_t size, struct s3_lte_dl_mac *m
 
 /* RLC AM, ten-bit SN */
 
-/* Reassembly buffer for a segmented SDU (an RRCConnectionReconfiguration with the Attach Accept), and out-of-order
- * PDUs waiting for a gap. The tower's build sets its own (components/tower/core/CMakeLists.txt). */
-#ifndef S3_LTE_RLC_SDU_BYTES
-#define S3_LTE_RLC_SDU_BYTES 512
-#endif
-#ifndef S3_LTE_RLC_HOLD_BYTES
-#define S3_LTE_RLC_HOLD_BYTES 384
-#endif
-
 enum {
 	S3_LTE_RLC_SN_MOD = 1024,
+	/* Reassembly buffer for a segmented SDU (an RRCConnectionReconfiguration with the Attach Accept). */
+	S3_LTE_RLC_SDU_BYTES = 512,
+	S3_LTE_RLC_HOLD_BYTES = 384,	/* Out-of-order PDUs waiting for a gap. */
 	S3_LTE_RLC_RX_WINDOW = 32,	/* SNs tracked beyond VR(R). */
 	S3_LTE_RLC_MAX_NACKS = 8,
 };
@@ -290,22 +284,26 @@ uint8_t *s3_lte_srb1_rx_peek(struct s3_lte_srb1_rx *rx, size_t *size);
 /* Drop the oldest queued PDU (wiped). */
 void s3_lte_srb1_rx_pop(struct s3_lte_srb1_rx *rx);
 
-enum s3_lte_srb1_rx_kind {	/* Bits: one MAC PDU may hold both. */
+/* Flags: one MAC PDU can carry the eNodeB's STATUS and an AMD PDU as two SRB1 SDUs (36.321 6.1.2). */
+enum s3_lte_srb1_rx_kind {
 	S3_LTE_SRB1_RX_NONE = 0,	/* No SRB1 SDU in the MAC PDU. */
 	S3_LTE_SRB1_RX_DATA = 1,	/* AMD PDU. */
-	S3_LTE_SRB1_RX_STATUS = 2,	/* Valid STATUS PDU for our uplink. */
+	S3_LTE_SRB1_RX_STATUS = 2,	/* STATUS PDU for our uplink. */
 	S3_LTE_SRB1_RX_SRB2 = 4,	/* SRB2 AMD PDU (accounted in rx->srb2, its content dropped). */
 };
 
 /* What one MAC PDU did, for logs. Never holds message content. */
 struct s3_lte_srb1_rx_result {
-	uint8_t kind;		/* enum s3_lte_srb1_rx_kind bits */
-	int8_t rlc;		/* SDUs delivered, or a negative errno (-ENOTSUP: RF=1 segment). */
-	struct s3_lte_rlc_status status;	/* For s3_lte_srb1_acked() */
+	uint8_t kind;		/* enum s3_lte_srb1_rx_kind flags */
+	int8_t rlc;		/* AMD: SDUs delivered, or a negative errno (-ENOTSUP: RF=1 segment). */
+	int8_t status;		/* STATUS: 0 parsed, or a negative errno. */
+	int16_t sn;		/* STATUS ACK_SN; -1 if none. */
+	uint8_t nacks;		/* STATUS NACK count. */
+	int16_t nack_sn;	/* STATUS: its first NACK_SN, -1 none. */
 	int8_t ta;		/* Timing advance command, -1 if absent. */
 };
 
-/* Demux one DL-SCH MAC PDU and run all its SRB1 SDUs through RLC; PDCP PDUs are queued in rx. SRB2 AMD PDUs are only
+/* Demux one DL-SCH MAC PDU and run its SRB1 SDUs through RLC; PDCP PDUs are queued in rx. SRB2 AMD PDUs are only
  * accounted in rx->srb2 for the STATUS.
  * Returns the SDU count or -errno for a bad MAC PDU; other errors only in result. */
 int s3_lte_srb1_rx_mac(struct s3_lte_srb1_rx *rx, const uint8_t *pdu, size_t size,

@@ -188,9 +188,6 @@ int s3_lte_up_start(struct s3_lte_up *up, const struct s3_lte_bearer *bearer,
 int s3_lte_up_dns_query(struct s3_lte_up *up, const struct s3_lte_as_sec *as, const char *name,
 			uint16_t id, uint16_t sport, uint16_t ip_id);
 
-/* Query k = up->query + 1 (DNS ID + k, query 0's port) from slot once the current one is sent: length or -errno. */
-int s3_lte_up_dns_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot);
-
 /* Keep the query's AMD PDUs for RLC retransmission: a DRB STATUS then queues each NACK_SN up to
  * S3_LTE_RLC_MAX_RETX times. */
 void s3_lte_up_resend_start(struct s3_lte_up *up);
@@ -273,7 +270,7 @@ void s3_lte_up_set_sink(s3_lte_up_sink_fn sink, void *arg);
 int s3_lte_up_ip_first(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot, size_t capacity,
 		       const uint8_t *ip, size_t size);
 int s3_lte_up_ip_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot, size_t capacity,
-		      const uint8_t *ip, size_t size, unsigned k);
+		      const uint8_t *ip, size_t size, unsigned k, unsigned delta);
 
 /* Firmware only (s3_softsim_provision.c): the attach's user plane */
 
@@ -284,7 +281,7 @@ int s3_softsim_udp_query(const uint8_t **pdu);
 /* Hold mode: packet 0 / k from the hold's source. The first call of a try starts the user plane and tells the
  * hold the address, then returns -EAGAIN (also while no packet waits). */
 int s3_softsim_hold_first(const uint8_t **pdu);
-int s3_softsim_hold_next(unsigned k);
+int s3_softsim_hold_next(unsigned k, unsigned delta);
 /* The running hold's callbacks, NULL outside lte_ue_hold. */
 struct lte_ue_hold;
 void s3_softsim_hold_set(const struct lte_ue_hold *hold);
@@ -304,9 +301,6 @@ bool s3_softsim_udp_status_due(unsigned delta);
 /* The DRB's STATUS PDU (s3_lte_up_status) once a query is out, else 0. */
 int s3_softsim_udp_status(uint8_t *out, size_t capacity);
 
-/* s3_lte_up_dns_next() on the session's user plane, two slots in turn. */
-int s3_softsim_udp_next(void);
-
 /* The session's user plane (rach_dl_listen reads and drives it). */
 struct s3_lte_up *s3_softsim_udp(void);
 
@@ -317,7 +311,7 @@ void s3_softsim_udp_status_sent(const uint8_t *pdu, size_t size, unsigned delta)
 enum { S3_SOFTSIM_UDP_RESEND_LOOPS = 4 };
 void s3_softsim_udp_resend_start(void);
 bool s3_softsim_udp_resend_due(void);
-void s3_softsim_udp_resend_done(void);
+void s3_softsim_udp_resend_done(int sr, int seed);
 /* Knock resume: the DRB transmitter's HARQ as s3_lte_srb1_knocked(), and two more resend loops. */
 void s3_softsim_udp_knocked(void);
 

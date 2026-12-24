@@ -13,19 +13,41 @@
 #include "s3_lte_sec.h"
 #include "milenage.h"
 #include "aes.h"
+#include "aes_i.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
 
-/* lte_sec and milenage call these; the chip's s3_softsim.c provides them, the host test provides its own. */
+/* lte_sec and milenage call these; the chip provides them from the UE's s3_aes.c (lte_sec's EIA2/EEA2 use the
+ * heap-free s3_aes128_* round-key interface; onomondo's MILENAGE uses aes_128_encrypt_block). The host test
+ * provides its own over the same onomondo AES the chip links, so the vectors test that path end to end. */
+int s3_aes128_key(struct s3_aes128 *aes, const uint8_t key[16])
+{
+	const int rounds = rijndaelKeySetupEnc(aes->rk, key, 128);
+
+	if (rounds < 0) return -1;
+	aes->rk[AES_PRIV_NR_POS] = (u32)rounds;
+	return 0;
+}
+void s3_aes128_block(const struct s3_aes128 *aes, const uint8_t in[16], uint8_t out[16])
+{
+	aes_encrypt((void *)(uintptr_t)aes->rk, in, out);
+}
+void s3_aes128_wipe(struct s3_aes128 *aes)
+{
+	volatile uint8_t *byte = (volatile uint8_t *)aes;
+
+	for (size_t i = 0; i < sizeof(*aes); i++) byte[i] = 0;
+}
 int aes_128_encrypt_block(const uint8_t *key, const uint8_t *in, uint8_t *out)
 {
-	void *ctx = aes_encrypt_init(key, 16);
-	if (!ctx) return -1;
-	aes_encrypt(ctx, in, out);
-	aes_encrypt_deinit(ctx);
-	return 0;
+	struct s3_aes128 aes;
+	const int rc = s3_aes128_key(&aes, key);
+
+	if (rc == 0) s3_aes128_block(&aes, in, out);
+	s3_aes128_wipe(&aes);
+	return rc;
 }
 void ss_memzero(void *p, size_t n) { volatile uint8_t *v = p; while (n--) *v++ = 0; }
 

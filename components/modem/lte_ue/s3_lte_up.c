@@ -258,10 +258,10 @@ int s3_lte_up_dns_query(struct s3_lte_up *up, const struct s3_lte_as_sec *as, co
 }
 
 /* Open HARQ data blocks go to RLC retransmission, counted as acknowledged so the resend loop closes on their ACK. */
-static void up_requeue(struct s3_lte_up *up)
+static void up_requeue(struct s3_lte_up *up, unsigned delta)
 {
 	if (up->tx.retx != &up->retx) return;
-	up->requeued = (uint16_t)(up->requeued + s3_lte_srb1_requeue(&up->tx, 1U));
+	up->requeued = (uint16_t)(up->requeued + s3_lte_srb1_requeue(&up->tx, delta, 1U));
 }
 
 /* Query k starts: the resend record keeps query k - 1's PDUs and drops query k - 2's; else it restarts.
@@ -276,10 +276,10 @@ static void up_retx_next(struct s3_lte_up *up, const uint8_t *prev, unsigned pre
 static int up_ip_build(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *pdu, size_t capacity,
 		       const uint8_t *ip, size_t size);
 
-static __attribute__((noinline, noclone)) /* keeps the measured code */ int up_next_take(struct s3_lte_up *up, uint8_t *slot, int size, unsigned k)
+static __attribute__((noinline, noclone)) /* keeps the measured code */ int up_next_take(struct s3_lte_up *up, uint8_t *slot, int size, unsigned k, unsigned delta)
 {
 	struct s3_lte_srb1_tx *tx = &up->tx;
-	if (up->retx.enabled) up_requeue(up);
+	if (up->retx.enabled) up_requeue(up, delta);
 	up_retx_next(up, tx->pdcp, (unsigned)tx->length);
 	/* The new SDU on the same RLC entity: stale padding entries keep their NDI, others are cleared. */
 	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
@@ -304,7 +304,7 @@ static __attribute__((noinline, noclone)) /* keeps the measured code */ int up_n
 }
 
 int s3_lte_up_ip_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot, size_t capacity,
-		      const uint8_t *ip, size_t size, unsigned k)
+		      const uint8_t *ip, size_t size, unsigned k, unsigned delta)
 {
 	if (!up || !as || !slot || !ip || up->state == S3_LTE_UP_IDLE || k != up->query + 1U ||
 	    k >= S3_LTE_UP_QUERIES_MAX) {
@@ -314,17 +314,7 @@ int s3_lte_up_ip_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint
 	if (up->tx.submitted < up->tx.length) return -EBUSY;
 	const int n = up_ip_build(up, as, slot, capacity, ip, size);
 	if (n < 0) return n;
-	return up_next_take(up, slot, n, k);
-}
-
-int s3_lte_up_dns_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot)
-{
-	const unsigned k = up->query + 1U;
-	if (up->state == S3_LTE_UP_IDLE || k >= S3_LTE_UP_QUERIES_MAX) return -EINVAL;
-	if (up->tx.submitted < up->tx.length) return -EBUSY;
-	const int n = up_build(up, as, slot, S3_LTE_UP_DNS_NAME, (uint16_t)(up->dns_id + k), up->sport,
-			       (uint16_t)(up->ul_count * 7919U));
-	return n < 0 ? n : up_next_take(up, slot, n, k);
+	return up_next_take(up, slot, n, k, delta);
 }
 
 void s3_lte_up_resend_start(struct s3_lte_up *up)
@@ -339,7 +329,7 @@ unsigned s3_lte_up_watch(struct s3_lte_up *up, unsigned query_end)
 	up->watch = 1;
 	up->query_end = (uint16_t)query_end;
 	if (!up->retx.enabled || up->tx.submitted < up->tx.length) return 0;
-	up_requeue(up);
+	up_requeue(up, query_end);
 	return up->requeued;
 }
 
@@ -384,7 +374,8 @@ int s3_lte_up_poll(struct s3_lte_up *up, unsigned delta)
 		return -EALREADY;
 	}
 	const unsigned k = r->pdus - 1U;
-	if (s3_lte_rlc_retx_queue(r, (r->first_sn + k) & 1023U, k, 0, r->start[k + 1] - r->start[k], true) <= 0) return -EALREADY;
+	if (s3_lte_rlc_retx_queue(r, (r->first_sn + k) & 1023U, k, 0, r->start[k + 1] - r->start[k], delta,
+				  true) <= 0) return -EALREADY;
 	up->polls++;
 	return 0;
 }

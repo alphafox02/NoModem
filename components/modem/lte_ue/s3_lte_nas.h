@@ -210,8 +210,10 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 
 /* SRB1 session: RRC and NAS from RRC connection setup to the default bearer */
 
-/* Band advertised in UECapabilityInformation: 1 (the 10 MHz cell's) until set (apps/mhz20: SIB1's). */
-extern uint8_t s3_lte_ue_band;
+/* Band advertised in UECapabilityInformation: the 10 MHz cell's (band 1 by default). */
+#ifndef S3_LTE_UE_BAND
+#define S3_LTE_UE_BAND 1
+#endif
 
 /* What a reply (or follow-up) PDU carries. */
 enum s3_lte_srb_reply {
@@ -288,7 +290,7 @@ int s3_softsim_srb1_followup(struct s3_lte_srb1_event *ev, uint8_t *out, size_t 
 /* The default bearer of the last attach, or NULL. */
 const struct s3_lte_bearer *s3_softsim_bearer(void);
 
-/* The serving cell's PLMN (SIB1, first entry) for K_ASME. Returns 0 or -EINVAL. */
+/* The serving cell's PLMN (SIB1, first entry) for K_ASME (default LTE_CELL_MCC/MNC). Returns 0 or -EINVAL. */
 int s3_softsim_set_serving_plmn(unsigned mcc, unsigned mnc, unsigned mnc_digits);
 
 #endif

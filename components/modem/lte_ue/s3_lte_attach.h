@@ -44,6 +44,7 @@ struct s3_lte_srb1_tb {
 	uint8_t ndi, transmissions, rv, irv, buffer_status;
 	bool acknowledged, confirmed, new_rlc_pdu, control, pad;
 	uint8_t resend, so;
+	uint8_t log : 7;	/* the RLC resend log row (0..S3_LTE_RLC_RETX_LOG) */
 	/* A guessed copy with no credit: re-offered by a new block like a flushed one. */
 	uint8_t owed : 1;
 	uint8_t stale : 1;	/* s3_lte_srb1_drop_padding: a dropped padding block's NDI, nothing stored */
@@ -59,8 +60,8 @@ enum {
 	/* AMD PDUs kept: one SDU's, or a DRB session's previous and current query's. */
 	S3_LTE_RLC_RETX_PDUS = 40,
 	S3_LTE_RLC_RETX_QUEUE = 4,	/* NACKed PDUs or byte ranges waiting */
+	S3_LTE_RLC_RETX_LOG = 4,	/* log rows ("RLC resend" lines) */
 	S3_LTE_RLC_MAX_RETX = 4,	/* retransmissions of one AMD PDU (maxRetxThreshold here) */
-	S3_LTE_RLC_POLLS = 4,		/* t-PollRetransmit expiries per SDU */
 	S3_LTE_RLC_RESEND = 1, S3_LTE_RLC_RESEND_SEGMENT = 2, S3_LTE_RLC_RESEND_LSF = 4,
 	S3_LTE_RLC_RESEND_POLL = 8, S3_LTE_RLC_RESEND_NEW = 16,
 };
@@ -68,25 +69,37 @@ enum {
 /* The eNodeB sends each DL TB up to five times 8 ms apart: a NACK this soon after the last one is a copy. */
 enum { S3_LTE_RLC_RETX_HOLDOFF_MS = 40 };
 
+/* Outcome of a log row; sent/acked bytes outrank the send loop's result. */
+enum s3_lte_rlc_retx_result {
+	S3_LTE_RLC_RETX_QUEUED, S3_LTE_RLC_RETX_NO_SR, S3_LTE_RLC_RETX_NO_SEED,
+	S3_LTE_RLC_RETX_UNSENT, S3_LTE_RLC_RETX_MAX,
+};
+
+struct s3_lte_rlc_retx_log {
+	uint16_t sn, delta;	/* NACK_SN, after_msg4 of the STATUS */
+	int16_t sr, seed;	/* the send loop's SR and seed grant, -1 none */
+	uint8_t so, end, sent, acked, retx, result;	/* bytes so..end-1; retx: count after queueing */
+};
+
 struct s3_lte_rlc_retx {
 	bool enabled, armed;
-	uint8_t pdus, queued, loops;
+	uint8_t pdus, queued, logs, loops;
 	uint16_t first_sn;	/* SN of the SDU's first AMD PDU (start[0]) */
 	uint16_t debit;		/* bytes taken off tx->acknowledged while armed */
 	uint16_t status_at;	/* after_msg4 + 1 of the last STATUS that queued a NACK, 0 none */
-	uint16_t poll_at;	/* s3_lte_srb1_tick: after_msg4 + 1 when t-PollRetransmit started, 0 stopped */
-	uint8_t polls;		/* its expiries for this SDU (S3_LTE_RLC_POLLS: done, or all ACKed) */
 	/* DRB session: PDUs starting below base belong to the previous SDU (prev); start[] is relative to base. */
 	uint8_t base;
 	const uint8_t *prev;
 	uint8_t start[S3_LTE_RLC_RETX_PDUS + 1];	/* PDCP offset where PDU k began; start[pdus]: end */
 	uint8_t count[S3_LTE_RLC_RETX_PDUS];		/* retransmissions queued per PDU */
-	struct { uint16_t sn; uint8_t so, end; } queue[S3_LTE_RLC_RETX_QUEUE];	/* bytes so..end-1 */
+	struct { uint16_t sn; uint8_t so, end, log; } queue[S3_LTE_RLC_RETX_QUEUE];	/* bytes so..end-1 */
+	struct s3_lte_rlc_retx_log log[S3_LTE_RLC_RETX_LOG];
 };
 
 /* Queue bytes so..end-1 of AMD PDU sn for retransmission (poll: outside the S3_LTE_RLC_MAX_RETX budget).
  * Returns -1 already waiting or full, 0 at S3_LTE_RLC_MAX_RETX, 1 queued. */
-int s3_lte_rlc_retx_queue(struct s3_lte_rlc_retx *r, unsigned sn, unsigned k, unsigned so, unsigned end, bool poll);
+int s3_lte_rlc_retx_queue(struct s3_lte_rlc_retx *r, unsigned sn, unsigned k, unsigned so, unsigned end,
+			  unsigned delta, bool poll);
 /* Queue a STATUS PDU's NACKs (SOend 0x7fff = to the end). */
 struct s3_lte_rlc_status;
 void s3_lte_rlc_retx_status(struct s3_lte_rlc_retx *r, const struct s3_lte_rlc_status *status, unsigned delta);
@@ -142,23 +155,17 @@ int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsig
 /* Bytes waiting on tx and, in *bsr, the short BSR for them. */
 uint16_t s3_lte_srb1_pending(const struct s3_lte_srb1_tx *tx, uint8_t *bsr);
 
-/* Knock: with a bearer, on the second SR in a row without a seed grant.
+/* Knock: with a bearer, on the second SR in a row without a seed grant or when the answer timer ran out.
  * It first listens for a grant (eNodeB alive), else tries up to knock PRACH + Msg3 (C-RNTI CE, short BSR,
  * marker ccch[0] = S3_LTE_KNOCK_MARKER). Limits in s3_lte_knock_left. */
 enum {
 	S3_LTE_KNOCK_STOPS = 3, S3_LTE_KNOCK_LATEST_MS = 7500,
 	S3_LTE_KNOCK_SESSION_STOPS = 8, S3_LTE_KNOCK_END_MS = 600,
-	S3_LTE_KNOCK_MARKER = 0x3B,
+	S3_LTE_KNOCK_ANSWER_MS = 1000, S3_LTE_KNOCK_MARKER = 0x3B,
 };
 bool s3_lte_knock_left(unsigned stops, unsigned after_msg4, unsigned window);
-bool s3_lte_knock_due(unsigned stops, bool bearer, unsigned noseed_run, unsigned after_msg4, unsigned window);
-
-/* The radio bearer whose transmitter the next uplink grant serves. Pure: no radio, no log. SRB2 when it has data,
- * then SRB1 when it owes anything (data, STATUS, resends, a block asked again), else the bearer once it is up.
- * status_first: the bearer's STATUS (due or queued) before both: the eNodeB stops polling for it after 0.3-2 s and
- * the bearer's downlink is dead from then on. */
-enum s3_lte_ul_rb { S3_LTE_UL_SRB1, S3_LTE_UL_SRB2, S3_LTE_UL_DRB };
-enum s3_lte_ul_rb s3_lte_ul_pick(bool srb2, bool srb1, bool drb_up, bool drb_status, bool status_first);
+bool s3_lte_knock_due(unsigned stops, bool bearer, bool done, unsigned noseed_run,
+		      unsigned answer_at, unsigned after_msg4, unsigned window);
 
 /* A session of up to S3_LTE_SESSION_MAX DNS queries on one bearer: query j is due at t0 + TICK * j and starts
  * once the previous one is sent and answered, or REPLY_MS after it was sent. Ends at s3_lte_session_end.
@@ -225,19 +232,14 @@ int s3_lte_srb1_queue(struct s3_lte_srb1_tx *tx, const uint8_t *pdcp, size_t len
 /* s3_lte_srb1_queue() on a copy in store (lives as long as the SDU). -ENOSPC: too big. */
 int s3_lte_srb1_queue_copy(struct s3_lte_srb1_tx *tx, uint8_t *store, size_t capacity,
 			   const uint8_t *pdcp, size_t length);
-/* SRB1: the eNB's STATUS. All sent ACKed: delivered, resends and polls end; else its NACKed PDUs go on tx->retx
- * and the ACKed blocks are dropped. Returns the PDUs waiting. */
-unsigned s3_lte_srb1_acked(struct s3_lte_srb1_tx *tx, const struct s3_lte_rlc_status *status, unsigned delta);
-/* Each loop: t-PollRetransmit (TS 36.322 5.2.2.3), no STATUS within t_poll ms of the SDU's end or the last
- * resend: its last AMD PDU again with P = 1, S3_LTE_RLC_POLLS times at most. Arms the resend while any waits.
- * Returns 1 when a poll was queued. */
-int s3_lte_srb1_tick(struct s3_lte_srb1_tx *tx, unsigned delta, unsigned t_poll);
+/* SRB1: queue the AMD PDU nack_sn on tx->retx, then drop the ACKed blocks. Returns the PDUs waiting. */
+unsigned s3_lte_srb1_nacked(struct s3_lte_srb1_tx *tx, unsigned nack_sn, unsigned delta);
 /* Queue an SRB1 reply into the unused store slot and keep the previous reply's PDUs in r; blocks abandoned at
  * maxHARQ-Tx (force: any un-ACKed one) are owed as RLC resends. Returns the blocks owed, -ENOSPC or -EBUSY. */
 int s3_lte_srb1_queue_carry(struct s3_lte_srb1_tx *tx, struct s3_lte_rlc_retx *r, uint8_t *const store[2],
-			    const uint8_t *pdcp, size_t length, bool force);
+			    const uint8_t *pdcp, size_t length, unsigned delta, bool force);
 /* Sent data blocks with >= min_tx HARQ tx and no ACK are queued as RLC resends; returns their bytes. */
-unsigned s3_lte_srb1_requeue(struct s3_lte_srb1_tx *tx, unsigned min_tx);
+unsigned s3_lte_srb1_requeue(struct s3_lte_srb1_tx *tx, unsigned delta, unsigned min_tx);
 /* Drop ACKed blocks, so a new grant with their NDI carries what is owed. */
 void s3_lte_srb1_drop_acked(struct s3_lte_srb1_tx *tx);
 /* Move the resend record to the new SDU, keeping the previous one; else restart at next_sn. */
@@ -260,20 +262,53 @@ int s3_lte_srb1_control_on(struct s3_lte_srb1_tx *tx, unsigned lcid, const uint8
 /* Arm or disarm sending tx->retx's queue; arming keeps a DRB loop open until PHICH ACKs the resends. */
 void s3_lte_srb1_resend_arm(struct s3_lte_srb1_tx *tx, bool armed);
 
-/* The eNodeB's timing advance commands: one 3 to 4 ms after the PUSCH that starts its timer (seen after a
- * SetupComplete, assumed after a knock's Msg3), then every 928 ms, five copies 8 ms apart, the first often 1 ms
- * early. 1920 ms after the last one ACKed it drops the uplink. Any one clock in ms; 0: none. */
-enum { S3_LTE_TA_PERIOD = 928, S3_LTE_TA_COPY = 8, S3_LTE_TA_SPAN = 34, S3_LTE_TA_TIMER = 1920, S3_LTE_TA_GAP = 16 };
-struct s3_lte_ta {
-	uint32_t ref;		/* the first copy of the last command known */
-	uint32_t seen_at, fired_at, row_at;	/* the last copy decoded, answered, and tried (none before row_at + 1) */
-	uint32_t deadline;	/* no copy past it unless one was decoded since; 0: no such limit */
+/* TA-CE ACK predictor, in subframes after Msg4. The eNodeB sends a TA CE every 928 ms (five copies 8 ms apart)
+ * from base; deadline D = sn_done_tx + 8 + 1920 (TA timer). Blocks after D are not aimed at until a CE decoded
+ * at or after D re-phases. Pure: no globals, no I/O. */
+enum s3_lte_ta_src { S3_LTE_TA_LATCH, S3_LTE_TA_DEC, S3_LTE_TA_EXTRA };
+enum {
+	S3_LTE_TA_PERIOD = 928, S3_LTE_TA_COPY = 8, S3_LTE_TA_COPIES = 5,
+	S3_LTE_TA_TIMER = 1920, S3_LTE_TA_EXTRA_SPAN = 12,
+	/* Minimum gap of a target after the last fire or decode. */
+	S3_LTE_TA_GAP = 16,
+	/* G1: max fires per block; G2: no block k >= MAX_BLOCK without a re-phase; fires within BLOCK_SPAN are one block. */
+	S3_LTE_TA_BLOCK_FIRES = 2, S3_LTE_TA_MAX_BLOCK = 4, S3_LTE_TA_BLOCK_SPAN = 40,
 };
-/* The command nearest to t, its first copy. */
-uint32_t s3_lte_ta_near(const struct s3_lte_ta *ta, uint32_t t);
-/* The next copy from on (each step ms of a command's) to answer. */
-uint32_t s3_lte_ta_aim(const struct s3_lte_ta *ta, uint32_t from, unsigned step);
-/* A block of a command's size at t; sure: decoded, a command wherever it is. */
-void s3_lte_ta_sighted(struct s3_lte_ta *ta, uint32_t t, bool sure);
+
+struct s3_lte_ta_state {
+	uint16_t base;		/* first-copy TTI of the last known TA CE block */
+	uint16_t last_rephase;	/* d of the last re-phase (valid when rephase > 0) */
+	uint16_t deadline;	/* D, set by the seed, moved by s3_lte_ta_alive */
+	/* The block's first ACK fire, 0 none (G4), and its fire count. */
+	uint16_t last_fire;
+	uint8_t src;		/* enum s3_lte_ta_src of base */
+	uint8_t rephase;	/* re-phases so far (saturates at 255) */
+	uint8_t block_fires;
+	bool fresh;		/* re-phased since the last deadline move (G2) */
+};
+
+/* Latch base and deadline (keeps a base a decode already set). */
+void s3_lte_ta_seed(struct s3_lte_ta_state *state, uint16_t sn_done_tx);
+/* The next copy TTI T >= from to carry the HARQ-ACK (P_k + 8j + e). Sets *k, *j. Returns T, -ETIME past the
+ * deadline, -ENOENT past uint16 or G2. */
+int s3_lte_ta_next(const struct s3_lte_ta_state *state, uint16_t from, uint8_t *k, uint8_t *j);
+/* A decoded TA-CE-only block at d re-phases base. Returns S3_LTE_TA_MOVE_EXTRA/DEC when it lifted the deadline
+ * cut, else 0. */
+int s3_lte_ta_rephase(struct s3_lte_ta_state *state, uint16_t d);
+
+/* Deadline-move reasons (ta_ack why=). */
+enum {
+	S3_LTE_TA_MOVE_FIRE = 1,	/* ours: a grant alive at >= D + 30 after a fire before D */
+	S3_LTE_TA_MOVE_EXTRA = 2,	/* the eNodeB's extra CE decoded at D .. D + 12: cut lifted */
+	S3_LTE_TA_MOVE_DEC = 3,		/* a CE decoded later than D + 12: cut lifted */
+	S3_LTE_TA_ALIVE_AFTER = 30,	/* ms past D before a grant counts as evidence */
+};
+/* An ACK fired on the copy at g (recorded only). */
+void s3_lte_ta_fired(struct s3_lte_ta_state *state, uint16_t g);
+/* A UL grant at delta >= D + 30 after a fire before D: the eNodeB took that ACK, D moves to its first
+ * fire + 4 + 1920. Returns S3_LTE_TA_MOVE_FIRE or 0. */
+int s3_lte_ta_alive(struct s3_lte_ta_state *state, uint16_t delta);
+/* A knock's Msg3 restarts the eNodeB's TA timer: base = msg3, D = msg3 + S3_LTE_TA_TIMER. */
+void s3_lte_ta_knocked(struct s3_lte_ta_state *state, uint16_t msg3);
 
 #endif

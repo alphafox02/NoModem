@@ -4,8 +4,6 @@
 #include <errno.h>
 #include <string.h>
 
-uint8_t s3_lte_ue_band = 1;
-
 enum {
 	emm_discriminator = 0x07,
 	protected_header = 6,	/* Security header type, MAC, sequence number. */
@@ -473,15 +471,6 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 		goto out;
 	}
 
-	/* The same RAND again before the security mode (our answer was lost): the stored RES without the USIM, whose
-	 * SQN check would fail, and K_ASME stays (TS 24.301 5.4.2.4). */
-	static uint8_t last[16 + 8];
-	if (msg->type == S3_LTE_EMM_AUTHENTICATION_REQUEST && sec && sec->state == S3_LTE_NAS_SEC_PENDING &&
-	    sec->ksi == msg->ksi && msg->rand && !memcmp(msg->rand, last, 16)) {
-		n = s3_lte_nas_auth_response(last + 16, 8, reply, capacity);
-		if (n > 0 && auth) *auth = S3_LTE_NAS_AUTH_OK;
-		goto out;
-	}
 	uint8_t security = msg->security, sqn = msg->sqn, integrity = msg->integrity;
 	n = s3_lte_nas_handle_dl(body, body_size, profile, sequence, &response, msg, reply,
 				 capacity);
@@ -493,7 +482,6 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 		if (auth) *auth = ok ? S3_LTE_NAS_AUTH_OK : reply[2];
 		/* Keep K_ASME, never CK/IK: AUTN starts with SQN xor AK. */
 		if (ok && sec) s3_lte_nas_sec_from_aka(sec, response.ck, response.ik, msg->autn, msg->ksi);
-		if (ok) memcpy(last, msg->rand, 16), memcpy(last + 16, response.res, 8);
 	}
 	wipe(&response, sizeof(response));
 out:
@@ -768,7 +756,7 @@ int s3_lte_srb1_answer(struct s3_lte_srb1_session *s, const struct s3_softsim_pr
 		n = s3_lte_rrc_ue_capability_enquiry(rrc, rrc_size, &transaction, &rats);
 		if (n) break;
 		ev->info = rats;
-		n = s3_lte_rrc_ue_capability_information(transaction, s3_lte_ue_band, rats & 1U,
+		n = s3_lte_rrc_ue_capability_information(transaction, S3_LTE_UE_BAND, rats & 1U,
 							 rrc_reply, sizeof(rrc_reply));
 		if (n > 0) n = srb_pdu(s, 1, rrc_reply, (size_t)n, true, out, capacity, &ev->ul_sn);
 		if (n > 0) ev->reply = S3_LTE_REPLY_UE_CAPABILITY;

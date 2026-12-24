@@ -16,6 +16,36 @@ menu "LTE cell and board"
         range -1 503
         default -1
 
+    config LTE_CELL_N1_PUCCH_AN
+        int "10 MHz cell: SIB2 n1PUCCH-AN (until SIB2 is read)"
+        range 0 2047
+        default 12
+
+    config LTE_CELL_NRB_CQI
+        int "10 MHz cell: SIB2 nRB-CQI (until SIB2 is read)"
+        range 0 98
+        default 1
+
+    config LTE_CELL_DELTA_SHIFT
+        int "10 MHz cell: SIB2 deltaPUCCH-Shift (until SIB2 is read)"
+        range 1 3
+        default 1
+
+    config LTE_CELL_MCC
+        int "PLMN for the keys until SIB1 is read (the 20 MHz path never reads it): MCC"
+        range 0 999
+        default 1
+
+    config LTE_CELL_MNC
+        int "PLMN for the keys: MNC"
+        range 0 999
+        default 1
+
+    config LTE_CELL_MNC_DIGITS
+        int "PLMN for the keys: digits of the MNC"
+        range 2 3
+        default 2
+
     config LTE_BOARD_XTAL_PPB
         int "Board: crystal correction (parts per billion, 0: auto)"
         default 0

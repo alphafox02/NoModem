@@ -1,0 +1,9 @@
+# ESP32-S31 (e.g. the N16R16 Function CoreBoard): octal PSRAM at 200 MHz. The SPIRAM block in sdkconfig.defaults
+# is for the S3's octal module (80 MHz), an invalid speed for the S31's PSRAM, which would otherwise leave SPIRAM
+# off and the 16 MS/s receive ring unable to allocate. The scanner's work memory goes to PSRAM, the rest stays
+# in internal RAM. A board without PSRAM still boots (IGNORE_NOTFOUND).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y

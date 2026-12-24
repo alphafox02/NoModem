@@ -153,8 +153,6 @@ static inline uint64_t rach_ul_capture_at(uint64_t expected, bool short_capture)
 /* The FFT start (decoder samples) of a capture taken at observed for a subframe starting at expected. */
 int rach_fft_start(uint64_t expected, uint64_t observed);
 int rach_tune(struct lte_ue *ue, const char *phase, uint32_t mhz);
-/* Sleep until 3.5 ms before a capture more than 5 ms away (esp_sdr_rx_capture_at refuses one 6 ms ahead). */
-void rach_sleep_to(uint64_t at);
 /* A Msg4 candidate capture delta subframes after the RAR capture: 0, -ETIME or errno. */
 int rach_receive_msg4(const struct rar_capture *rar, unsigned delta, size_t words,
 		      struct rar_capture *candidate);
@@ -193,9 +191,6 @@ int rach_send_preamble(struct lte_ue *ue, const struct rach_options *options,
 /* Capture RAR subframe `subframe` into *capture. 0 or errno. */
 int rach_capture_response(struct lte_ue *ue, const struct rach_options *options, uint64_t prach_cycle,
 			  unsigned subframe, bool shorten, struct rar_capture *capture);
-/* On a raster the link lives long enough for the crystal to drift: follow the downlink's CFO on a locked capture of
- * subframe sf, the uplink's with it. */
-void rach_track_cfo(struct lte_ue *ue, const struct esp_sdr_rx_burst *burst, int start, unsigned sf);
 /* Encode the Msg3 for the RAR grant at slot and rv into the staging buffers. 0 or errno. */
 int rach_encode_request(const struct esp_sdr_rar *rar, const struct rach_options *options,
 			uint32_t rb, uint32_t length, uint32_t mcs, uint32_t slot, uint32_t rv);

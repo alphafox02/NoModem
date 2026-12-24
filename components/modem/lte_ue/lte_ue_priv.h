@@ -25,12 +25,20 @@ struct rach_dl_state;
 
 /* Types of the context's state */
 
+struct dl_status_event {
+	uint16_t delta;		/* after_msg4 of the AMD PDU that called for it */
+	int16_t sr, seed;
+	uint8_t result;
+};
+
 struct dl_tx_event {
-	int16_t queued, seed;
+	int16_t queued, sr, seed;
 	uint16_t sent, acked, total;
-	uint8_t auth, status;
+	uint8_t auth, status, run;
 	uint8_t sends;		/* rach_dl_send calls for this reply (saturates at 127) */
 };
+
+enum session_ms { ms_query, ms_knock, ms_status, ms_resend };
 
 enum { msg4_aim_pairs = 4 };
 
@@ -52,17 +60,6 @@ struct lte_ue {
 	struct setup_nar_votes {
 		uint8_t dci[4], nack[4];
 	} nar_votes;
-	/* Kept across attempts. rar: prach_rar_first(). msg4_at: the last Msg4 DCI's subframe + 1. raster: an eNodeB that
-	 * grants once per SR, in one subframe of every frame, and leaves a missed grant unanswered: that grant, its
-	 * subframe, the silent SRs left until it is forgotten (0: none). */
-	struct {
-		uint8_t at, misses;
-	} rar;
-	uint8_t msg4_at;
-	struct {
-		struct esp_sdr_ul_grant grant;
-		uint8_t subframe, left;
-	} raster;
 	/* Per sign-in: new RACHes after the first, and whether the last try ended dead. */
 	struct {
 		uint8_t retries;
@@ -87,12 +84,15 @@ struct lte_ue {
 		bool owed;	/* a resume happened: rach_dl_listen checks SRB1 once (rach_knock_owed) */
 		uint8_t stops;
 		uint16_t ta;	/* the try's RAR TA */
+		uint16_t answer_at;	/* answer timer: query end + S3_LTE_KNOCK_ANSWER_MS, UINT16_MAX used */
 		uint32_t msg3;	/* cycle of the try's Msg3 */
 		uint64_t rar_cycle;	/* the try's RAR capture (nominal cycle, subframe): rach_knock_seed */
 		uint8_t rar_subframe, base_subframe;
 		uint64_t base;	/* The session's msg4_cycle, msg4_subframe at the stop */
 		struct esp_sdr_rar rar_copy;	/* the session's RAR with the knock's TA (resume) */
-		bool failed;	/* the last stop brought no grant */
+		struct {
+			uint8_t live, resumed, tries;	/* live: a seed without a knock */
+		} stop[S3_LTE_KNOCK_SESSION_STOPS];
 	} knock;
 	/* Per attempt. hole_at: hole wait start; covered: HARQ phases met; send_max: longest STATUS send (ms);
 	 * srb1_owed: an SRB1 NACK held in the hole wait. */
@@ -126,8 +126,8 @@ lte_ue_err_t lte_ue_connect(lte_ue_t *ue, const struct lte_ue_tower *tower);
 #define lte_note(ue, bit) do { if (!(ue)->knock.trying) (ue)->facts.notes |= (bit); } while (0)
 #define lte_note_sub(ue, bit, code) do { if (!(ue)->knock.trying) { \
 		(ue)->facts.notes |= (bit); (ue)->facts.sub = (int16_t)(code); } } while (0)
-/* The session's facts, once in rach_probe_staged_setup before dl_state is wiped. */
-void lte_facts_session(struct lte_ue *ue);
+/* The session's facts, once in rach_probe_staged_setup before dl_state is wiped. listen: the session ran. */
+void lte_facts_session(struct lte_ue *ue, bool listen);
 
 #define lte_print(ue, fmt, ...)   (ue)->out((ue)->out_arg, LTE_OUT_NORMAL, fmt "\n", ##__VA_ARGS__)
 #define lte_error(ue, fmt, ...)   (ue)->out((ue)->out_arg, LTE_OUT_ERROR, fmt "\n", ##__VA_ARGS__)
@@ -145,9 +145,8 @@ enum {
 	cell_prach_tx_bias_hz = CONFIG_LTE_BOARD_PRACH_BIAS_HZ,
 	cell_pusch_tx_bias_hz = CONFIG_LTE_BOARD_PUSCH_BIAS_HZ,
 	cycles_per_us = SDR_CYCLES_PER_US,
+	cycles_per_subframe = 1000 * cycles_per_us,
 };
-/* One subframe of the cell on this board's cycle counter: 240,000 with the crystal's error (rach_run). */
-extern int cycles_per_subframe;
 
 /* A timing advance of ta steps (16 Ts each, 36.213 4.2.3) in CPU cycles: exactly 125 per step at 240 MHz,
  * 166 2/3 at 320 MHz (rounded to the nearest cycle). */
@@ -171,9 +170,12 @@ enum { setup_srb1_acked = 16 };
  * new RACHes. */
 enum { abort_after_ms = 150, abort_retries = 3 };
 
+struct setup_run;
+
 struct rach_setup_uplink {
 	const struct rach_options *options;
 	const struct esp_sdr_rar *rar;
+	struct setup_run *run;	/* where rach_send_staged_setup() leaves its loop's byte counts */
 	uint64_t msg4_cycle;
 	/* S31: cycles msg4_cycle runs ahead of the uplink's time base (rach_ul_base): the session's first realignment to
 	 * the downlink, which the RACH's timing advance already covers on the uplink. 0 on the S3. */
@@ -207,7 +209,6 @@ struct rach_setup_uplink {
 	bool catch_cut;		/* The loop ends after its seed row (rach_setup_budget) */
 	/* A loop whose grants dried up ends there; the caller asks again (SR). */
 	bool stop_dry;
-	uint8_t step;		/* The send loop's row distance: 8 (HARQ) or raster_ms */
 	/* Subframes after Msg4: the PUSCH carrying the PDU's last RLC SN, the last PUSCH, the last UL grant decoded. */
 	uint16_t sn_done_tx, last_tx, last_grant;
 	/* Subframes after Msg4: where srsRAN's next new DCI on the last decoded grant's process is due. */
@@ -216,7 +217,7 @@ struct rach_setup_uplink {
 	bool ta_on;
 	/* A DRB STATUS or resend loop while the answer is pending never stays open for a target. */
 	bool no_ta_hold;
-	struct s3_lte_ta ta;
+	struct s3_lte_ta_state ta;
 };
 
 /* The uplink's Msg4 time base: SR, PUCCH and PUSCH instants count from it. */
@@ -224,11 +225,6 @@ static inline uint64_t rach_ul_base(const struct rach_setup_uplink *setup)
 {
 	return setup->msg4_cycle - (uint64_t)setup->rx_skew;
 }
-
-/* lte_ue.raster: the row distance, rows after an SR or a block whose BSR asks for more, silent SRs. */
-enum { raster_ms = 10, raster_rows = 5, raster_silent = 24 };
-/* An eNodeB whose RAR comes later than + 5, as this project's S3 tower: only its grants may be a raster. */
-static inline bool rach_late(const struct lte_ue *ue) { return ue->rar.at > 5U; }
 
 enum {
 	setup_grant_limit = 500,
@@ -248,6 +244,11 @@ enum {
 	/* One symbol on one core; msg3_real_stage_finish() renders on both. */
 	setup_symbol_us = 625,
 	setup_finish_join_us = 80,
+};
+
+/* A send loop's bytes when it ended: sent, PHICH-ACKed, all. */
+struct setup_run {
+	uint16_t submitted, acknowledged, total;
 };
 
 /* Send-loop rows aim at predicted TA CE copies; only the target row carries the HARQ-ACK. A loop about to end
@@ -282,13 +283,22 @@ enum {
 	dl_t_reordering_ms = 35,
 	dl_drb_status_bytes = 6,	/* DRB STATUS PDU capacity (s3_lte_up_status, 13.1) */
 	dl_drb_status_bsr_bytes = 4,	/* The same beside a BSR for query bytes owed: 1 NACK */
+	/* The eNodeB stops UL grants at its first TA CE + 1920 ms (timeAlignmentTimer) unless renewed; the CE's proxy is
+	 * the PUSCH carrying SetupComplete's last RLC SN + this. */
+	dl_ta_after_tx_ms = 8,
+	dl_ta_timer_ms = 1920,
 };
 
-enum { knock_tries = 3 };	/* per stop */
+enum dl_status_result { dl_status_no_pdu, dl_status_no_sr, dl_status_no_seed, dl_status_unsent,
+			dl_status_sent, dl_status_acked };
+/* Knock tries per stop and query slots per session (one per uplink packet of a held link). */
+#define knock_tries() 3U
+#define session_queries() ((unsigned)LTE_UE_HOLD_PACKETS)
 /* 32-bit cycle times after Msg4 hold 17,895 ms: the latest session end plus a last knock stays below. */
-_Static_assert((uint64_t)(S3_LTE_SESSION_END_MAX + 2000) * 1000 * cycles_per_us <= UINT32_MAX &&
+_Static_assert((uint64_t)(S3_LTE_SESSION_END_MAX + 2000) * cycles_per_subframe <= UINT32_MAX &&
 	     S3_LTE_WINDOW_MAX + 4000 <= S3_LTE_SESSION_END_MAX + 2000, "32-bit cycle times wrap");
-/* Hold mode runs past the 32-bit cycle wrap: those sites are 64-bit (its ms times: rach_time_back). */
+/* Hold mode runs past the 32-bit cycle wrap (those sites are 64-bit); its uint16_t ms times must not wrap. */
+_Static_assert(S3_LTE_HOLD_END_MS + 2000 <= UINT16_MAX, "hold mode: 16-bit ms times wrap");
 
 /* No secrets: RAND's first two bytes at most, never RES, keys or message bytes. */
 struct dl_nas_event {
@@ -301,7 +311,9 @@ enum { dl_auth_none = 0xfe };
 
 /* Static (not on this call chain's stack); zeroed per attempt and wiped after printing. */
 struct rach_dl_state {
-	uint8_t nas_count, tx_count;
+	struct setup_run setup_run;	/* the SetupComplete's loops (the outcome); first: see rach_dl_session */
+	struct setup_run scratch_run;	/* every later loop's */
+	uint8_t run_count, nas_count, tx_count;
 	uint16_t last_delta;
 	struct dl_nas_event nas[dl_nas_events];
 	struct dl_tx_event tx[dl_replies];
@@ -309,9 +321,10 @@ struct rach_dl_state {
 	struct s3_lte_srb1_event rrc[dl_rrc_events];
 	struct s3_lte_srb1_rx rx;
 	uint8_t status_count;
-	uint16_t status_at;	/* after_msg4 of the AMD PDU that called for our last STATUS, 0 none */
 	uint16_t udp_at;	/* after_msg4 by which the DNS query goes (rach_dl_udp), 0 none */
 	uint16_t gap_since;	/* after_msg4 when the current RLC gap (held PDUs) was first seen */
+	struct dl_status_event status_tx[dl_status_events];
+	uint16_t ta_deadline;	/* after_msg4 of the first TA deadline, 0 unknown (rach_dl_session) */
 	/* The reply watch's aimed listen (s3_lte_up_next_aim); polled: an SRB1 poll seen. */
 	uint16_t aim_base;
 	uint8_t aim_left, aim_round, polled;
@@ -325,7 +338,7 @@ struct rach_dl_state {
 	uint8_t sdu[40];
 };
 
-/* Knock: a stop runs inside the session (rach_knock_miss); the PRACH/RAR/Msg3 chain nested
+/* Knock: a stop runs inside the session (rach_knock_miss, rach_knock_timer); the PRACH/RAR/Msg3 chain nested
  * there needs a 16 KB stack.
  * Attach Complete gate: this eNodeB's PHICH/NDI can say "received" for blocks it never decoded. In hold mode the
  * Attach Complete counts only on an SRB1 STATUS ACKing it; until then the first packet and the link-up wait
@@ -334,11 +347,16 @@ struct rach_dl_state {
 enum ac_gate { ac_none, ac_wait, ac_acked, ac_capped, ac_lost, ac_late, ac_dead };
 enum { ac_listen_ms = 48, ac_polls = 4, ac_cap_ms = 2000 };
 
+/* What started a knock stop (pre: never passed, skips the fast sync). */
+enum knock_by { knock_by_sr, knock_by_timer, knock_by_pre };
+
 /* The session of queries on the held link. Query 0 keeps its tx[] event; queries 1.. share ev. */
 struct rach_session {
 	struct s3_lte_session s;
 	struct dl_tx_event ev;
+	struct dl_status_event status;
 	uint16_t listen_to;	/* after_msg4: no FINISH of a part-sent query before */
+	uint16_t knock_ms;
 	uint16_t reconf_until;	/* after_msg4: a resume's wait for its Reconfiguration (knock_reconf_wait_ms), 0 none */
 	/* Our DRB STATUS for the current query's end: its bytes, 0 none; whether the last one sent NACKed. */
 	uint8_t tail[8], tail_size;
@@ -370,7 +388,6 @@ enum { fast_step_max = 24 };	/* samples at 16 Msps: 1.5 us (the base drifts ~1-3
 
 struct rach_response {
 	unsigned backoff_ms;
-	uint8_t delay;	/* of the capture, in subframes after the preamble's */
 	bool matched;
 };
 
@@ -392,12 +409,9 @@ int rach_setup_prerender(const struct rach_setup_uplink *setup, unsigned index);
 #endif
 bool rach_find_setup_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, unsigned first, unsigned end,
 				 struct esp_sdr_ul_grant *grant, unsigned *seed);
-/* The seed for the send after the SR at sr: found, or the known raster's (nothing captured). */
-bool rach_find_sr_seed(struct lte_ue *ue, struct rach_setup_uplink *setup, unsigned sr,
-		       struct esp_sdr_ul_grant *grant, unsigned *seed);
 void rach_send_staged_setup(struct lte_ue *ue, struct rach_setup_uplink *setup,
 				  struct esp_sdr_ul_grant prior, unsigned first);
-/* One more send loop for setup->tx. */
+/* One more send loop for setup->tx, its rows and counts added to setup->run. */
 void rach_send_more(struct lte_ue *ue, struct rach_setup_uplink *setup, struct esp_sdr_ul_grant grant,
 		    unsigned seed, unsigned limit);
 bool rach_retry_due(bool on, unsigned rounds, unsigned idle, size_t acked, size_t length);
@@ -408,19 +422,29 @@ SDR_NOINLINE void rach_probe_staged_setup(struct lte_ue *ue, struct rach_setup_u
 
 /* lte_ue_session.c */
 bool rach_session_on(struct lte_ue *ue);
+bool rach_answered(struct lte_ue *ue);
 SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *setup,
 				       const uint8_t *msg4, size_t length);
 
 /* System information read (phy10_si.c) */
 /* A DL sync's CFO beyond this is a false lock (CP estimate covers +-7.5 kHz; the board drifts to ~+2.5 kHz). */
-enum { S3_LTE_SYNC_CFO_MAX_HZ = 7000 };	/* the CP gives up to 7500; a warm board was 4750 off */
+enum { S3_LTE_SYNC_CFO_MAX_HZ = 5000 };
 struct s3_lte_system_info {
 	struct esp_sdr_sib1_cell sib1;
 	struct esp_sdr_sib2_rach rach;
 	uint64_t frame_start;
 	unsigned sfn;
 	float cfo;	/* the MIB sync's DL CFO estimate (Hz) */
+	uint64_t sync_cycle;	/* the MIB sync's capture start (cycles) */
+	bool sib2_cached;	/* rach from the cache (SIB1 tag unchanged) */
 };
+
+struct s3_lte_prerach {
+	bool anchor;	/* this try's SI read left an anchor (frame_start + MIB CFO) not yet used by a sync */
+	uint64_t mib_cap;	/* the MIB sync's capture start (cycles): the anchor's age counts from it */
+	float mib_cfo;
+};
+extern struct s3_lte_prerach s3_lte_prerach;
 
 int s3_lte_read_system_info(struct lte_ue *ue, struct s3_lte_system_info *info);
 

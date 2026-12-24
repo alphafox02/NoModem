@@ -842,28 +842,34 @@ int s3_lte_srb1_rx_mac(struct s3_lte_srb1_rx *rx, const uint8_t *pdu, size_t siz
 		       struct s3_lte_srb1_rx_result *result)
 {
 	if (!rx || !result) return -EINVAL;
-	*result = (struct s3_lte_srb1_rx_result){.ta = -1};
+	*result = (struct s3_lte_srb1_rx_result){.sn = -1, .ta = -1, .nack_sn = -1};
 	struct s3_lte_dl_mac mac;
 	int sdus = s3_lte_dl_mac_demux(pdu, size, &mac);
 	if (sdus < 0) return sdus;
 	if (mac.ta_present) result->ta = (int8_t)mac.ta_command;
-	for (int i = 0; i < sdus; i++) {
-		const struct s3_lte_dl_sdu *sdu = &mac.sdu[i];
-		if (sdu->lcid == S3_LTE_LCID_SRB2 && s3_lte_rlc_is_data(sdu->bytes, sdu->size)) {
+	for (unsigned i = 0; i < mac.sdus; i++) {
+		const struct s3_lte_dl_sdu *srb1 = &mac.sdu[i];
+		if (srb1->lcid == S3_LTE_LCID_SRB2 && s3_lte_rlc_is_data(srb1->bytes, srb1->size)) {
 			/* The eNodeB resends an un-ACKed SRB2 PDU until its max reTx, then drops the link. */
 			result->kind |= S3_LTE_SRB1_RX_SRB2;
-			(void)s3_lte_rlc_am_sink_pdu(&rx->srb2, sdu->bytes, sdu->size);
+			(void)s3_lte_rlc_am_sink_pdu(&rx->srb2, srb1->bytes, srb1->size);
 			continue;
 		}
-		if (sdu->lcid != S3_LTE_LCID_SRB1 || sdu->size == 0) continue;
-		if (s3_lte_rlc_is_data(sdu->bytes, sdu->size)) {
-			const int rc = s3_lte_rlc_am_rx_pdu(&rx->rlc, sdu->bytes, sdu->size, srb1_deliver, rx);
-			/* An error stays visible beside a good PDU */
-			if (result->rlc >= 0) result->rlc = (int8_t)(rc < 0 ? rc : result->rlc + rc);
-			result->kind |= S3_LTE_SRB1_RX_DATA;
-		} else if (s3_lte_rlc_status_parse(sdu->bytes, sdu->size, &result->status) == 0) {
+		if (srb1->lcid != S3_LTE_LCID_SRB1 || srb1->size == 0) continue;
+		if (!s3_lte_rlc_is_data(srb1->bytes, srb1->size)) {
+			struct s3_lte_rlc_status status;
 			result->kind |= S3_LTE_SRB1_RX_STATUS;
+			int rc = s3_lte_rlc_status_parse(srb1->bytes, srb1->size, &status);
+			result->status = (int8_t)rc;
+			if (rc == 0) {
+				result->sn = (int16_t)status.ack_sn;
+				result->nacks = status.nacks;
+				result->nack_sn = status.nacks ? (int16_t)status.nack_sn[0] : -1;
+			}
+			continue;
 		}
+		result->kind |= S3_LTE_SRB1_RX_DATA;
+		result->rlc = (int8_t)s3_lte_rlc_am_rx_pdu(&rx->rlc, srb1->bytes, srb1->size, srb1_deliver, rx);
 	}
 	return sdus;
 }

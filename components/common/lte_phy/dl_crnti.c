@@ -206,7 +206,7 @@ static int crnti_parse_1(const uint8_t *b, struct esp_sdr_dl_assignment *a)
 
 static inline int crnti_specific_bits(void)
 {
-	return g_dl_ports == 1 ? crnti_1_bits : crnti_2_bits;
+	return cell_ports == 1 ? crnti_1_bits : crnti_2_bits;
 }
 
 struct crnti_location {
@@ -323,7 +323,7 @@ static void crnti_find_odd(void *arg)
 static void crnti_search_run(struct crnti_search *s)
 {
 	/* Candidate order: repetition-confirmed locations first, UE-specific format before 1A. */
-	const int specific = g_dl_ports == 1 ? ESP_SDR_DL_DCI_1 : ESP_SDR_DL_DCI_2;
+	const int specific = cell_ports == 1 ? ESP_SDR_DL_DCI_1 : ESP_SDR_DL_DCI_2;
 	struct crnti_location *loc = s->locations;
 	const unsigned nloc = s->nloc;
 	for (unsigned i = 1; i < nloc; i++) {
@@ -462,7 +462,7 @@ static inline bool crnti_data_re(int subframe, int symbol, int k)
 {
 	if (pdsch_has_crs(symbol)) {
 		int shift = (PCI + (symbol % 7 ? 3 : 0)) % 6;
-		if (g_dl_ports == 1 ? k % 6 == shift : k % 3 == PCI % 3) return false;
+		if (cell_ports == 1 ? k % 6 == shift : k % 3 == PCI % 3) return false;
 	}
 	return !(pdsch_has_central_signals(subframe, symbol) && k >= 22 * 12 && k < 28 * 12);
 }
@@ -501,7 +501,7 @@ static __attribute__((noinline)) int crnti_channel(const struct crnti_pdsch *p, 
 	float *scratch = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
 	if (!grid || !hits || !raw || !ref || !scratch) return -ENOMEM;
 	static const int8_t symbols[4] = {0, 4, 7, 11};
-	const int ports = g_dl_ports == 1 ? 1 : 2;
+	const int ports = cell_ports == 1 ? 1 : 2;
 	bool have[4] = {true, false, false, false};
 	memcpy(raw, control->h0, sizeof(cplxf) * NCRS);
 	memcpy(raw + NCRS, control->h1, sizeof(cplxf) * NCRS);
@@ -1078,7 +1078,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	if (!d) return -ENOMEM;
 	*d = (struct crnti_demap){
 		.p = &p, .h0 = h0, .h1 = h1, .modulation = info->modulation,
-		.diversity = g_dl_ports != 1 && (info->format == ESP_SDR_DL_DCI_1A || info->precoding == 0),
+		.diversity = cell_ports != 1 && (info->format == ESP_SDR_DL_DCI_1A || info->precoding == 0),
 		.position = 128, .jp = nrows * (24 * info->rv + 2), .E = E, .K_p = K_p,
 		.nrows = nrows, .ndummy = K_p - outlen / 3 > 0 ? K_p - outlen / 3 : 0, .Ncb = Ncb,
 		.wb = wb,
@@ -1086,7 +1086,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 	ret = crnti_channel(&p, control, h0, h1, &d->omega);
 	if (ret) return ret;
 	float mean = 0.0f;
-	if (g_dl_ports == 1) {
+	if (cell_ports == 1) {
 		/* One layer, no SFBC or TPMI. The demapper equalises each RE with its own h0. */
 		for (int s = 0; s < p.nsc; s++) {
 			mean += crealf(h0[s]) * crealf(h0[s]) + cimagf(h0[s]) * cimagf(h0[s]);

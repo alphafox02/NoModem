@@ -31,6 +31,16 @@ _Static_assert(CELL_TAB_PCI == ESP_SDR_DL_PCI, "pdcch_regs.h is made for another
 /* -O3 for the grant and Msg4 deadline; cold paths (cell search, MIB/SI, EVM test) stay small to save flash. */
 #define DL_COLD __attribute__((cold))
 
+/* The per-subframe hot path runs from flash through the instruction cache. On the S31 the sustained decode has
+ * almost no real-time margin, and the cache-line placement of these functions decides whether it keeps up; pin the
+ * hottest (the per-symbol demod, called ~14x a subframe with a 1024-point FFT each) into internal RAM so they never
+ * stall on a cache miss. The S3 has margin to spare, so it leaves them in flash. */
+#if CONFIG_IDF_TARGET_ESP32S31
+#define DL_HOT __attribute__((section(".iram1.lte_hot")))
+#else
+#define DL_HOT
+#endif
+
 #define NFFT 1024
 #define NUSED 600
 #define NSYM 14
@@ -102,7 +112,7 @@ static inline uint32_t capture_word(const uint32_t *words, int count, int index,
 	return complete || (index >= 0 && index < count) ? words[index] : 0;
 }
 
-static __attribute__((noclone)) void demod_full_symbol(const uint32_t *w, int nw, int start, int osym, cplxf *td, bool fast)
+static DL_HOT __attribute__((noclone)) void demod_full_symbol(const uint32_t *w, int nw, int start, int osym, cplxf *td, bool fast)
 {
 	int off[NSYM]; sym_offsets(off);
 	int s0 = start + off[osym];
@@ -175,7 +185,7 @@ static __attribute__((noclone)) void demod_full_symbol(const uint32_t *w, int nw
 }
 
 /* demod_full_symbol(fast) without the widen: returns the sc16 FFT's int16 bins (the C-RNTI EXACT fast path). */
-static void demod_fast16(const uint32_t *w, int nw, int start, int osym, int16_t *d16)
+static DL_HOT void demod_fast16(const uint32_t *w, int nw, int start, int osym, int16_t *d16)
 {
 	int off[NSYM]; sym_offsets(off);
 	int s0 = start + off[osym];

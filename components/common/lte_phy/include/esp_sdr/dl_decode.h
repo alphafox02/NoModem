@@ -206,7 +206,14 @@ struct esp_sdr_dl_assignment {
 
 /* Workspace (16-byte aligned, overwritten): ~12 KB + 46 * (TBS + 24) and at least 12 KB + 576 * nprb; 128 KB
  * takes TBS ~2.5 kbit, 64 KB ~1.1 kbit. Larger blocks return -EFBIG. */
+#if CONFIG_IDF_TARGET_ESP32S31
+/* The S31's connected-mode decode runs in a 60 KB span bank and spills large PDSCH/turbo to the TX window,
+ * so only the initial grid and trace storage must fit up front; PDSCH and turbo sizes are checked after the
+ * grant. A flat 64 KB minimum here rejects the 60 KB bank and fails every connected-mode decode (-ENOMEM). */
+#define ESP_SDR_DL_CRNTI_WORKSPACE_MIN (12U * 1024U)
+#else
 #define ESP_SDR_DL_CRNTI_WORKSPACE_MIN (64U * 1024U)
+#endif
 int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigned subframe,
 			    uint16_t rnti, uint8_t *out, size_t cap,
 			    struct esp_sdr_dl_assignment *info, void *workspace,

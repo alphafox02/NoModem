@@ -46,6 +46,10 @@ menu "LTE cell and board"
         range 2 3
         default 2
 
+    config LTE_CELL_DIR
+        string "Folder of the cell's tables, in the repository (empty: the example cell's)"
+        default ""
+
     config LTE_BOARD_XTAL_PPB
         int "Board: crystal correction (parts per billion, 0: auto)"
         default 0

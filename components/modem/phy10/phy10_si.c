@@ -49,8 +49,11 @@ static int read_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *bu
 	for (unsigned attempt = 0; attempt < 5; attempt++) {
 		int ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, burst, 0, 0, &observed);
 		if (ret != 0) return ret;
-		/* The shared DL chain keys its REG tables off the runtime PCI; a fixed-cell build still finds it. */
+#if CONFIG_LTE_PHY_ANY_CELL
+		/* An any-cell build keys its run-time REG tables off the PCI found on the chip; a fixed-cell build
+		 * already knows it at compile time (ESP_SDR_DL_PCI) and bakes the tables in. */
 		if (esp_sdr_dl_get_pci() < 0 && esp_sdr_dl_find_pci(burst->words, (int)burst->count) != 0) continue;
+#endif
 		int start, sf;
 		float coherence;
 		if (esp_sdr_dl_sync(burst->words, burst->count, &start, &sf, &coherence, NULL) == 0 &&
@@ -75,7 +78,9 @@ static int read_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *bu
 			continue;
 		}
 		esp_sdr_dl_set_ports(mib.ports);
+#if CONFIG_LTE_PHY_ANY_CELL
 		if (esp_sdr_cell_regs_build(esp_sdr_dl_get_pci(), mib.phich_res, mib.phich_ext) != 0) return -ENOMEM;
+#endif
 		info->frame_start = expected;
 		info->sfn = mib.sfn;
 		return 0;

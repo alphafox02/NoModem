@@ -9,12 +9,22 @@ set(o2 crc sequence cbsegm tc_interl_lte rm_turbo ra modem_table
 set(o3 turbodecoder_gen msg3_real_encode dl_rar pie_ref ul_precode)
 set(os lte_tables mac_pdu system_info vecstub turbodecoder prach_stage
        phy_worker)
-# dl_crnti.c is part of dl_rar.c (#include). cell_regs: the cell's REG tables, made at run time.
-list(APPEND os cell_regs)
+# dl_crnti.c is part of dl_rar.c (#include). cell_regs: the cell's REG tables, made at run time
+# (CONFIG_LTE_PHY_ANY_CELL only; a fixed-cell build uses pdcch_regs.h's compile-time tables instead).
+if(CONFIG_LTE_PHY_ANY_CELL)
+  list(APPEND os cell_regs)
+endif()
 set(c_srcs)
 foreach(f ${o2} ${o3} ${os})
   list(APPEND c_srcs "${f}.c")
 endforeach()
+# A fixed-cell (!CONFIG_LTE_PHY_ANY_CELL) build bakes the REG tables in from pdcch_regs.h: CONFIG_LTE_CELL_DIR's
+# (a lab build's private/lab_cell) on the include path first, else the example cell's here (another PCI's tables
+# fail a static assert in dl_rar.c).
+set(cell)
+if(CONFIG_LTE_CELL_DIR)
+  set(cell "${CMAKE_CURRENT_LIST_DIR}/../../../${CONFIG_LTE_CELL_DIR}")
+endif()
 # The vector kernels: esp-dsp's FFTs for the target (aes3: ESP32-S3, arp4: ESP32-S31) and, on the S3, ours
 # (PIE; pie_ref.c and msg3_real_encode.c run their C models elsewhere).
 if(CONFIG_IDF_TARGET_ESP32S3)
@@ -27,7 +37,7 @@ endif()
 
 idf_component_register(SRCS ${c_srcs} ${pie_srcs} ${dsp_srcs}
                        INCLUDE_DIRS "include"
-                       PRIV_INCLUDE_DIRS "." "${tp}/srsran/include"
+                       PRIV_INCLUDE_DIRS ${cell} "." "${tp}/srsran/include"
                        REQUIRES esp_sdr sdr_os)
 
 # The ported code casts between pointer types.

@@ -13,10 +13,20 @@
 #include "esp_sdr/dl_decode.h"
 #include "esp_sdr/esp_sdr_rx.h"
 #include "srsran/phy/phch/ra.h"
-#include "cell_regs.h"
+#if CONFIG_LTE_PHY_ANY_CELL
+#include "cell_regs.h" /* made at run time for the cell found */
+#else
+#include <pdcch_regs.h> /* the cell's tables: CONFIG_LTE_CELL_DIR's, else the example cell's here */
+#endif
 #include "esp_sdr/esp_sdr_tx.h"
 
 #include "lte_phy_internal.h"
+
+/* Only when a real cell is pinned (PCI >= 0) must the baked-in tables match it; the default PCI -1
+ * ("detect on the chip") uses the example tables as a placeholder, so there is nothing to check. */
+#if !CONFIG_LTE_PHY_ANY_CELL && ESP_SDR_DL_PCI >= 0
+_Static_assert(CELL_TAB_PCI == ESP_SDR_DL_PCI, "pdcch_regs.h is made for another cell (scripts/cell_tables.c)");
+#endif
 
 /* -O3 for the grant and Msg4 deadline; cold paths (cell search, MIB/SI, EVM test) stay small to save flash. */
 #define DL_COLD __attribute__((cold))
@@ -45,11 +55,20 @@ static void sym_offsets(int* off)
 
 /* CRS channel estimation + validation */
 #include "srsran/phy/common/sequence.h"
-/* Physical cell id the DL chain works on (esp_sdr_dl_set_pci()). */
-static int g_pci = -1;
+/* Physical cell id the DL chain works on (esp_sdr_dl_set_pci()). A fixed-cell build knows it at compile time
+ * (ESP_SDR_DL_PCI == CELL_TAB_PCI, asserted above), so the per-subframe guards never trip; an any-cell build
+ * starts at -1 and finds it on the chip (esp_sdr_dl_find_pci()). */
+static int g_pci = ESP_SDR_DL_PCI;
 #define PCI g_pci
 void esp_sdr_dl_set_pci(int pci) { g_pci = pci; }
 int esp_sdr_dl_get_pci(void) { return g_pci; }
+
+#if !CONFIG_LTE_PHY_ANY_CELL
+/* Antenna ports of the cell, set from the decoded MIB. In an any-cell build this and esp_sdr_dl_set_ports() live in
+ * cell_regs.c; a fixed-cell build does not compile cell_regs.c, so they are here. */
+int cell_ports = 2;
+void esp_sdr_dl_set_ports(int ports) { if (ports == 1 || ports == 2 || ports == 4) cell_ports = ports; }
+#endif
 
 
 #define NCRS 100                 /* 2 per PRB * 50 */
@@ -1528,6 +1547,11 @@ static __attribute__((noipa)) /* keeps the measured code */ int phich_from_captu
 	if (PCI != CELL_TAB_PCI || subframe < 0 || subframe >= 10 || rb_start >= 50) {
 		return -EINVAL;
 	}
+#if !CONFIG_LTE_PHY_ANY_CELL
+	/* A fixed-cell build has no run-time cell_regs.c; the PHICH REGs come from pdcch_regs.h's compile-time macro
+	 * (7 groups is enough for 50 PRB, PHICH Ng=1). An any-cell build reads the run-time cell_phich_regs[13][3]. */
+	static const uint16_t cell_phich_regs[7][3] = CELL_PHICH_REGS;
+#endif
 
 	pusch_arena_reset();
 	cplxf *fft = pusch_arena_alloc(sizeof(cplxf) * NFFT);

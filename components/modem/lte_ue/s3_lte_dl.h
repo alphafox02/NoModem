@@ -41,11 +41,17 @@ int s3_lte_dl_mac_demux(const uint8_t *pdu, size_t size, struct s3_lte_dl_mac *m
 
 /* RLC AM, ten-bit SN */
 
+/* Reassembly buffer for a segmented SDU (an RRCConnectionReconfiguration with the Attach Accept), and out-of-order
+ * PDUs waiting for a gap. The tower's build sets its own (components/tower/core/CMakeLists.txt). */
+#ifndef S3_LTE_RLC_SDU_BYTES
+#define S3_LTE_RLC_SDU_BYTES 512
+#endif
+#ifndef S3_LTE_RLC_HOLD_BYTES
+#define S3_LTE_RLC_HOLD_BYTES 384
+#endif
+
 enum {
 	S3_LTE_RLC_SN_MOD = 1024,
-	/* Reassembly buffer for a segmented SDU (an RRCConnectionReconfiguration with the Attach Accept). */
-	S3_LTE_RLC_SDU_BYTES = 512,
-	S3_LTE_RLC_HOLD_BYTES = 384,	/* Out-of-order PDUs waiting for a gap. */
 	S3_LTE_RLC_RX_WINDOW = 32,	/* SNs tracked beyond VR(R). */
 	S3_LTE_RLC_MAX_NACKS = 8,
 };

@@ -17,7 +17,8 @@ unsigned lab_udp_blocks(void);
 unsigned lab_udp_ack(void);
 int lab_udp_packet(unsigned index,uint8_t tb[48]);
 int lab_udp_input(const uint8_t tb[35]);
-void lab_udp_close(void);
+/* True only if both the socket and the cellular interface closed. */
+bool lab_udp_close(void);
 int lab_dns_open(const uint8_t local[4]);
 unsigned lab_dns_bytes(bool reply);
 

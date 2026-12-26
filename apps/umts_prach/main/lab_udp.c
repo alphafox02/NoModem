@@ -394,15 +394,17 @@ static void detach(void *unused)
     attached=false;
 }
 
-void lab_udp_close(void)
+bool lab_udp_close(void)
 {
-    if (fd>=0) lwip_close(fd);
+    bool closed=fd<0 || lwip_close(fd)==0;
     fd=-1;
     if (attached) tcpip_callback_wait(detach,NULL);
     ready=from_app=false;
     unread=response_length=length=0;
     memset(&rx,0,sizeof rx);
     memset(payload,0,sizeof payload);
+    memset(packet,0,sizeof packet);
+    return closed && !attached;
 }
 
 static int open_bearer(const uint8_t address[4])

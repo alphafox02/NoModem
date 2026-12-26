@@ -517,13 +517,19 @@ static int relay_read(unsigned turn,uint8_t *data)
 
 #endif
 
-static void release_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
+#if CONFIG_UMTS_WIRED_REARM
+/* Single radio task. Only the successful end of relay_session can set this. */
+static bool relay_released;
+#endif
+
+static int release_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
 {
 	memset(release_tb,0,sizeof release_tb);
 	int rc=exchange_dch(d,origin,echo,RELEASE_REQUEST);
 	if (!rc) rc=exchange_dch(d,origin,echo,RELEASE_COMPLETE);
 	memset(release_tb,0,sizeof release_tb);
 	P("RRC_RELEASE result=%d\n",rc);
+	return rc;
 }
 
 static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
@@ -578,11 +584,14 @@ static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct l
 #endif
 		done++;
 	}
-	lab_udp_close();
+	if (!lab_udp_close() && !rc) rc=-EIO;
 	P("RELAY_DONE matched=%u result=%d\n",done,rc);
 	if (idle) {
 		if (done && exchange_dch(d,origin,echo,FINAL_STATUS)) return;
-		release_dch(d,origin,echo);
+		if (release_dch(d,origin,echo)) return;
+#if CONFIG_UMTS_WIRED_REARM
+		relay_released=done>0 && !rc;
+#endif
 	}
 }
 
@@ -1255,7 +1264,7 @@ static void once(uint64_t target, bool short_test, int response_slot, enum liste
 static void run_request(uint64_t target,unsigned pos)
 {
 	once(target,false,(int)pos,MESSAGE);
-#ifdef UMTS_WIRED_RELAY
+#if defined(UMTS_WIRED_RELAY) && !CONFIG_UMTS_WIRED_REARM
 	lab_wired_close();
 #endif
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
@@ -1452,26 +1461,61 @@ static int acquire_lab(struct acq_target *target)
 	return rc;
 }
 
+#if CONFIG_UMTS_WIRED_REARM
+/* The FACH allocation and bound Ethernet socket live for the whole boot.
+ * Invalidate the capture metadata and every per-access decision. The next
+ * datagram must start at Msg1 with a fresh timing fit and setup. */
+static void reset_wired_access(void)
+{
+	relay_released=false;
+	last_rx=0;
+	fired=played=setup_valid=prepared=false;
+	step=REQUEST;
+	packet_hint=0;
+	fach_pages=0;
+	memset(&received_setup,0,sizeof received_setup);
+	memset(pages,0,sizeof pages);
+	memset(fach_t0,0,sizeof fach_t0);
+	memset(decoder,0,sizeof *decoder);
+	for (unsigned j=0;j<RACH_SLICES;j++) {
+		heap_caps_free(slices[j]);
+		slices[j]=NULL;
+	}
+}
+#endif
+
 static void wired_startup(void)
 {
 	if (ready_hash!=0x165ef720u) { P("AUTO_STOP hash\n"); return; }
 	char *arm[]={"arm-relay"};
 	if (!command(arm,1) || !allow_relay) { P("AUTO_STOP arm\n"); return; }
-	P("AUTO_READY waiting for Ethernet\n");
-	int n;
-	do { n=lab_wired_prime(); } while (!n);
-	if (n<0) { P("AUTO_STOP socket=%d\n",n); return; }
-	P("AUTO_TRIGGER bytes=%d\n",n);
-	int rc=prepare_request();
-	struct acq_target target={0};
-	if (!rc) rc=acquire_lab(&target);
-	if (rc || target.slot>=61440 || target.slot%24!=21) {
-		P("AUTO_STOP acquisition=%d\n",rc);
-		return;
+	for (;;) {
+		P("AUTO_READY waiting for Ethernet\n");
+		int n;
+		do { n=lab_wired_prime(); } while (!n);
+		if (n<0) { P("AUTO_STOP socket=%d\n",n); return; }
+		P("AUTO_TRIGGER bytes=%d\n",n);
+		int rc=prepare_request();
+		struct acq_target target={0};
+		if (!rc) rc=acquire_lab(&target);
+		if (rc || target.slot>=61440 || target.slot%24!=21) {
+			P("AUTO_STOP acquisition=%d\n",rc);
+			return;
+		}
+		P("AUTO_VERIFIED origin=%u slot=%u stack=%u\n",target.origin,target.slot,
+		  (unsigned)uxTaskGetStackHighWaterMark(NULL));
+		run_request(target.tick,target.slot);
+#if CONFIG_UMTS_WIRED_REARM
+		if (!relay_released) break;
+		reset_wired_access();
+		P("AUTO_REARM internal=%u psram=%u stack=%u\n",
+		  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+		  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+		  (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#else
+		break;
+#endif
 	}
-	P("AUTO_VERIFIED origin=%u slot=%u stack=%u\n",target.origin,target.slot,
-	  (unsigned)uxTaskGetStackHighWaterMark(NULL));
-	run_request(target.tick,target.slot);
 	P("AUTO_STOP fired=%d stack=%u\n",fired,(unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
 #endif

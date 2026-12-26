@@ -1,6 +1,6 @@
 # S31 Band VII PRACH probe
 
-Experimental standalone test for the isolated, attenuated OpenBTS lab. It uses a fixed downlink at 2680 MHz and uplink at 2560 MHz with primary scrambling code 469, scrambling word 0, signature 13 and subchannel 1. The default build omits the software SIM. An opt-in build can exchange one ICMP packet using a public test fixture. A full UE would read the PRACH parameters from SIB5. This lab implementation uses the values checked in the local OpenBTS configuration and requires the broadcast SIB5 to reassemble.
+Experimental standalone test for the isolated, attenuated OpenBTS lab. It uses a fixed downlink at 2680 MHz and uplink at 2560 MHz with primary scrambling code 469, scrambling word 0, signature 13 and subchannel 1. The default build omits the software SIM. An opt-in build runs a full data-plane probe over 3G against a public test fixture: packet attach, an assigned IPv4 bearer, ICMP, UDP, DNS, TCP, HTTP over a single connection, an orderly radio release, and an experimental bounded UDP sensor-relay mode. A full UE would read the PRACH parameters from SIB5. This lab implementation uses the values checked in the local OpenBTS configuration and requires the broadcast SIB5 to reassemble.
 
 ## Build and validate
 

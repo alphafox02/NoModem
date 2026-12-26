@@ -1,11 +1,8 @@
 # Build check for the ESP32-S31 (docs/esp32s31.md): default apps and the public test profile, with ESP-IDF master (the S31 is a preview
-# target there). Nothing is released. Runs on pushes to esp32s31, pull requests that touch the code, or by hand.
+# target there). Nothing is released. Runs on pull requests that touch the code, or by hand.
 name: build esp32s31
 on:
   workflow_dispatch:
-  push:
-    branches: [esp32s31]
-    paths: ["apps/**", "components/**", "third_party/**", ".github/workflows/build-esp32s31.yml"]
   pull_request:
     paths: ["apps/**", "components/**", "third_party/**", ".github/workflows/build-esp32s31.yml"]
 permissions:

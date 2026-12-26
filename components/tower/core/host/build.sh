@@ -10,6 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
 core=$here/..                                  # components/tower/core
 sec=$repo/components/common/lte_sec
+ue=$repo/components/modem/lte_ue
 uicc=$repo/third_party/onomondo-uicc
 ss=$uicc/src/softsim
 out=$here/build
@@ -18,7 +19,7 @@ CC=${CC:-cc}
 
 inc="-I$core -I$sec/include -I$ss -I$ss/milenage -I$ss/crypto -I$uicc/include"
 common="-O2 -g -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing -DCONFIG_USE_SYSTEM_HEAP $inc"
-srcs="$here/core_test.c $core/tower_core.c $core/tower_dl.c $sec/s3_lte_sec.c \
+srcs="$here/core_test.c $core/tower_crypto.c $ue/s3_aes.c $core/tower_core.c $core/tower_dl.c $sec/s3_lte_sec.c \
  $ss/crypto/aes-internal.c $ss/crypto/aes-internal-enc.c \
  $ss/milenage/milenage.c $ss/milenage/milenage_usim.c"
 
@@ -79,12 +80,11 @@ fi
 "$here/attach_test.sh" || rc=1	# tower_attach: the attach after authentication
 
 # tower_conn: the whole connection against the phone side over the tower's subframe-5 schedule, with lost blocks.
-ue=$repo/components/modem/lte_ue
 sizes=$(sed -n 's/^target_compile_definitions(.* PUBLIC \(.*\) \(.*\))$/-D\1 -D\2/p' "$here/../CMakeLists.txt")	# As in the firmware
 flags="-O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-pointer-sign -Wno-unused-function \
  -fno-strict-aliasing -DCONFIG_USE_SYSTEM_HEAP $sizes -I$core -I$ue -I$sec/include -I$uicc/include -I$ss"
 srcs="$here/conn_test.c $core/tower_conn.c $core/tower_attach.c $core/tower_core.c $core/tower_dl.c $sec/s3_lte_sec.c \
- $ue/s3_lte_attach.c $ue/s3_lte_dl.c $ue/s3_lte_nas.c $ue/s3_lte_up.c $ue/s3_softsim.c $uicc/utils/ss_profile.c \
+ $ue/s3_lte_attach.c $ue/s3_lte_dl.c $ue/s3_lte_nas.c $ue/s3_lte_up.c $ue/s3_softsim.c $ue/s3_aes.c $uicc/utils/ss_profile.c \
  $ss/milenage/milenage.c $ss/milenage/milenage_usim.c $ss/crypto/aes-internal.c $ss/crypto/aes-internal-enc.c"
 # shellcheck disable=SC2086
 $CC $flags $srcs -o "$out/conn_test"

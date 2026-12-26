@@ -427,6 +427,14 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 		memset(tb,0,sizeof tb);
 	}
 	heap_caps_free(frame);
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+	/* A refill can have only 35 us to spare. Keep the radio worker above
+	 * the unpinned Ethernet RX task (priority 15) during the slot train.
+	 * Leave IRQs and the scheduler running between playback windows. */
+	const UBaseType_t saved_priority=uxTaskPriorityGet(NULL);
+	const bool boost=!rc && saved_priority<16;
+	if (boost) vTaskPrioritySet(NULL,16);
+#endif
 	if (rc) P("DCH_TX prepare=%d\n",rc);
 	else rc=esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_16MSPS,UL);
 	int rx=-1;
@@ -478,6 +486,9 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 		}
 		rx=esp_sdr_tx_loop_end_on(DL);
 	}
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+	if (boost) vTaskPrioritySet(NULL,saved_priority);
+#endif
 	if (!reuse_ack) heap_caps_free(ack);
 	for (unsigned i=0;i<blocks;i++) heap_caps_free(data[i]);
 	if (wave!=tcp_idle) heap_caps_free(wave);

@@ -3,37 +3,11 @@
 #ifndef SCAN_H_
 #define SCAN_H_
 
-#include <stdbool.h>
-#include <stdint.h>
-
 #include <esp_sdr/esp_sdr_rx.h>
 
-#include "cell_search.h"
+#include "scan_types.h"
 
-struct sib1_info {
-	int nplmn, band;
-	struct {
-		int mcc, mnc, mnc_digits;
-	} plmn[6];
-	unsigned tac, cell_id;
-	bool barred, tdd;
-};
 int sib1_cell(const uint8_t *b, int size, struct sib1_info *out);
-
-struct cell {
-	int32_t khz;		/* the raster point */
-	int pci, sf, band;
-	enum cs_layout layout;
-	float signal_db, snr_db, cfo_hz, sss;
-	uint64_t t_pss;		/* cycle count at the PSS's useful part (subframe sf) */
-	int nprb, ports, sfn;	/* nprb 0: no MIB */
-	int32_t ppb;		/* the crystal value this cell gives (with a MIB) */
-	bool xtal_ok;		/* ppb from the CRS sync (precise), not only the PSS */
-	bool weak;		/* a weak SSS: kept only with a MIB */
-	bool sib1;
-	bool sib1_no_mem; /* 15/20 MHz: no memory for the decoder (no PSRAM) */
-	struct sib1_info si;
-};
 
 #define SCAN_CELLS_MAX 32
 #define SCAN_XTAL_MAX_PPB 25000 /* boards are about 10 ppm off; beyond 25 the raster point may be the wrong one */

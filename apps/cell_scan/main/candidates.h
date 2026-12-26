@@ -2,7 +2,7 @@
 #ifndef SCAN_CANDIDATES_H_
 #define SCAN_CANDIDATES_H_
 
-#include "scan.h"
+#include "scan_types.h"
 
 /* Precise CRS timing alone can survive a failed MIB attempt. Keep a decoded
  * cell even with coarse timing, but only use a precise one for the crystal. */

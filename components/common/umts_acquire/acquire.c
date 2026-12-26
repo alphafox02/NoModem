@@ -102,7 +102,7 @@ static int pilot(struct acq *a, const int8_t *iq, uint64_t tick, struct acq_lock
     for (int q=0;q<2;q++) {
         sample(a,iq,q,512,dc0,dc1);
         for (int k=centre-width;k<centre+width;k++) {
-            int off=(k+FRAME)%FRAME;
+            int off=(k+2*FRAME)%FRAME;
             float p=power(a,off,2);
             if (p>high) { high=p; best=off; phase=q; }
         }

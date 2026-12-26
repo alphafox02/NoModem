@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Conducted lab only. Boot in receive, never automatically transmit. */
+/* Conducted lab only. Receive on boot. Only the opt-in wired image accepts a packet trigger. */
 #include "esp_attr.h"
 #include "esp_system.h"
 #include "driver/uart.h"
@@ -26,6 +26,11 @@
 #include "lab_udp.h"
 #ifdef UMTS_WIRED_RELAY
 #include "lab_wired.h"
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+#include <errno.h>
+#include <math.h>
+#include "umts/acquire.h"
+#endif
 #endif
 #endif
 #include "umts/rach_message.h"
@@ -1223,6 +1228,21 @@ static void once(uint64_t target, bool short_test, int response_slot, enum liste
 	}
 }
 
+static void run_request(uint64_t target,unsigned pos)
+{
+	once(target,false,(int)pos,MESSAGE);
+#ifdef UMTS_WIRED_RELAY
+	lab_wired_close();
+#endif
+#if CONFIG_UMTS_PUBLIC_LAB_SIM
+	/* Includes all early returns from the access sequence. */
+	umts_lab_transfer_clear(&public_reply);
+	umts_lab_security_clear(&security);
+	memset(attach_tb,0,sizeof attach_tb);
+	reply_ready=security_ready=attach_ready=pdp_ready=false;
+#endif
+}
+
 static bool command(char **w,int n)
 {
 	if (n==1 && !strcmp(w[0],"trace")) { mark(0); P("TRACE ready\n"); }
@@ -1330,22 +1350,103 @@ static bool command(char **w,int n)
 		if (!strcmp(w[0],"listen")) listen(target,(unsigned)pos,256,EARLY);
 		else if (!strcmp(w[0],"request2560")) {
 			if (!prepared) return false;
-			once(target,false,(int)pos,MESSAGE);
-#ifdef UMTS_WIRED_RELAY
-			lab_wired_close();
-#endif
-#if CONFIG_UMTS_PUBLIC_LAB_SIM
-			/* Includes all early returns from the access sequence. */
-			umts_lab_transfer_clear(&public_reply);
-			umts_lab_security_clear(&security);
-			memset(attach_tb,0,sizeof attach_tb);
-			reply_ready=security_ready=attach_ready=pdp_ready=false;
-#endif
+			run_request(target,(unsigned)pos);
 		}
 		else once(target,false,(int)pos,!strcmp(w[0],"turn2560") ? TURN : FULL);
 	} else return false;
 	return true;
 }
+
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+/* Same 7.5 us timestamp correction and quantisation as emit_iq(), without
+ * transporting any samples or clock decisions across the USB console. */
+static int acquire_once(struct acq *a,int8_t *iq,struct acq_lock *lock)
+{
+	struct esp_sdr_rx_span span;
+	int rc=esp_sdr_rx_capture_span_at(ESP_SDR_RATE_16MSPS,ACQ_SAMPLES,0,5000,NULL,NULL,&span);
+	if (rc) return rc;
+	if (span.count!=ACQ_SAMPLES) return -EIO;
+	unsigned n=0;
+	for (unsigned b=0;b<span.segs;b++) {
+		const uint32_t *src=span.seg[b].words;
+		if (span.seg[b].count>ACQ_SAMPLES-n) return -EIO;
+		for (unsigned j=0;j<span.seg[b].count;j++,n++) {
+			iq[2*n]=esp_sdr_rx_i(src[j])>>2;
+			iq[2*n+1]=esp_sdr_rx_q(src[j])>>2;
+		}
+	}
+	last_rx=span.t0+sdr_us_to_cycles(15)/2;
+	return acq_push(a,iq,n,last_rx,lock);
+}
+
+static int acquire_lab(struct acq_target *target)
+{
+	access_ppb=-700;
+	int rc=esp_sdr_set_freq_corr_ppb(access_ppb);
+	if (rc) return rc;
+	size_t bytes=acq_bytes();
+	uint8_t *mem=heap_caps_malloc(bytes+2*ACQ_SAMPLES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+	if (!mem) return -ENOMEM;
+	struct acq *a=acq_init(mem,bytes,SDR_CYCLES_PER_US);
+	unsigned locks=0,miss=0;
+	rc=-EINVAL;
+	for (unsigned i=0;a && i<ACQ_LIMIT;i++) {
+		/* Vary sample phase within the 10 ms frame despite the RTOS tick. */
+		vTaskDelay(1);
+		sdr_sleep_us((i*7919u)%9539u);
+		struct acq_lock l;
+		rc=acquire_once(a,(int8_t *)(mem+bytes),&l);
+		if (rc==-ENODATA && ++miss<3) continue;
+		if (rc) break;
+		miss=0;
+		locks++;
+		rc=-ENODATA;
+		if (locks==1 || locks%8==0)
+			P("AUTO_LOCK n=%u frame=%u hz=%d peak=%d ppb=%d\n",
+			  locks,l.frame,(int)l.hz,(int)l.peak,access_ppb);
+		if ((locks==5 || (locks>1 && locks%24==1)) && fabsf(l.hz)>100) {
+			int ppb=access_ppb-(int)lroundf(l.hz/2.68f);
+			if (abs(ppb)>5000) { rc=-ERANGE; break; }
+			last_rx=0;
+			int tune=esp_sdr_set_freq_corr_ppb(ppb);
+			if (tune) { rc=tune; break; }
+			access_ppb=ppb;
+			continue;
+		}
+		if (locks<32 || locks%8) continue;
+		rc=acq_verify(a);
+		if (rc==-ENODATA) continue;
+		if (rc) break;
+		rc=acq_predict(a,sdr_cycles64(),target);
+		if (!rc || (rc!=-ERANGE && rc!=-ENODATA)) break;
+	}
+	heap_caps_free(mem);
+	return rc;
+}
+
+static void wired_startup(void)
+{
+	if (ready_hash!=0x165ef720u) { P("AUTO_STOP hash\n"); return; }
+	char *arm[]={"arm-relay"};
+	if (!command(arm,1) || !allow_relay) { P("AUTO_STOP arm\n"); return; }
+	P("AUTO_READY waiting for Ethernet\n");
+	int n;
+	do { n=lab_wired_prime(); } while (!n);
+	if (n<0) { P("AUTO_STOP socket=%d\n",n); return; }
+	P("AUTO_TRIGGER bytes=%d\n",n);
+	int rc=prepare_request();
+	struct acq_target target={0};
+	if (!rc) rc=acquire_lab(&target);
+	if (rc || target.slot>=61440 || target.slot%24!=21) {
+		P("AUTO_STOP acquisition=%d\n",rc);
+		return;
+	}
+	P("AUTO_VERIFIED origin=%u slot=%u stack=%u\n",target.origin,target.slot,
+	  (unsigned)uxTaskGetStackHighWaterMark(NULL));
+	run_request(target.tick,target.slot);
+	P("AUTO_STOP fired=%d stack=%u\n",fired,(unsigned)uxTaskGetStackHighWaterMark(NULL));
+}
+#endif
 
 static int no_sim(const char *s,size_t len) { (void)s; (void)len; return -1; }
 static bool empty(void) { return false; }
@@ -1372,6 +1473,12 @@ static void worker(void *arg)
 #endif
 	P("S31 PRACH RX init=%d hash=%08x\n",rc,(unsigned)ready_hash);
 	if (rc) { vTaskDelete(NULL); return; }
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+	wired_startup();
+	lab_wired_close();
+	vTaskDelete(NULL);
+	return;
+#endif
 	static const struct lab_shell shell={"S31 PRACH 1",no_sim,empty,clear,command};
 	lab_shell_run(&shell);
 }
@@ -1385,5 +1492,11 @@ void app_main(void)
 	ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,256,0,0,NULL,0));
 	ESP_ERROR_CHECK(uart_param_config(UART_NUM_0,&config));
 	ESP_ERROR_CHECK(uart_set_pin(UART_NUM_0,U0TXD_GPIO_NUM,U0RXD_GPIO_NUM,-1,-1));
-	xTaskCreatePinnedToCore(worker,"prach",6144,NULL,5,NULL,1);
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+	/* SI reassembly and the BCH Viterbi decoder share this task stack. */
+	const unsigned stack=16384;
+#else
+	const unsigned stack=6144;
+#endif
+	xTaskCreatePinnedToCore(worker,"prach",stack,NULL,5,NULL,1);
 }

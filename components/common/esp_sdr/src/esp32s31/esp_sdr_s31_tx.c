@@ -31,7 +31,6 @@
 #include "soc/hp_system_reg.h"
 #include "soc/soc.h"
 
-#include "esp_attr.h"
 #include "s31_priv.h"
 
 #include <esp_sdr/esp_sdr_rx.h>
@@ -490,7 +489,7 @@ int esp_sdr_tx_loop_end_on(uint32_t mhz)
 /* Play one contiguous shot of the whole window-resident frame, started at target_cycle. Interrupts masked and
  * the other core stalled while the window is engine-owned (as s31_dump_shot does for capture), so no RTOS or PHY
  * code touches it. The whole frame is one shot, so there is no mid-frame re-arm (which would interrupt-WDT). */
-static int IRAM_ATTR s31_tx_fire_contiguous(size_t total, uint32_t target_cycle)
+static int S31_WINDOW_ATTR s31_tx_fire_contiguous(size_t total, uint32_t target_cycle)
 {
 	sdr_irq_state_t irq;
 	uint32_t ctrl = (uint32_t)total | S31_TX_PLAY_ENABLE;

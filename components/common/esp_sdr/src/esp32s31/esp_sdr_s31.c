@@ -20,7 +20,6 @@
 
 #include "heap_memory_layout.h"
 
-#include "esp_attr.h"
 #include "s31_priv.h"
 
 /* The capture bank and span bank 1, out of the heap (they also hold the dump engine's shots). */
@@ -58,7 +57,7 @@ static int gain_index = ESP_SDR_RX_GAIN_AUTO;
 
 /* Dump-engine shot */
 
-sdr_irq_state_t IRAM_ATTR s31_window_enter(void)
+sdr_irq_state_t S31_WINDOW_ATTR s31_window_enter(void)
 {
 	sdr_irq_state_t irq = sdr_irq_mask();
 
@@ -66,7 +65,7 @@ sdr_irq_state_t IRAM_ATTR s31_window_enter(void)
 	return irq;
 }
 
-void IRAM_ATTR s31_window_exit(sdr_irq_state_t irq)
+void S31_WINDOW_ATTR s31_window_exit(sdr_irq_state_t irq)
 {
 	esp_ipc_isr_release_other_cpu();
 	sdr_irq_restore(irq);

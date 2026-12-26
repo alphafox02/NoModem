@@ -18,6 +18,15 @@
 
 #include "sdr_os.h"
 
+/* Only the UMTS probe needs the tighter deadline between playback slices.
+ * Keep the original code placement for LTE and standalone scan builds. */
+#ifdef S31_PRACH_REUSE
+#include "esp_attr.h"
+#define S31_WINDOW_ATTR IRAM_ATTR
+#else
+#define S31_WINDOW_ATTR
+#endif
+
 #include <esp_sdr/esp_sdr.h>
 
 /* Sample-dump engine (MODEM_DATADUMP, MODEM_BASE + 0x9000): one-shot 80 MS/s capture of 32-bit words

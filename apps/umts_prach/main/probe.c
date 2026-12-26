@@ -241,7 +241,8 @@ static int receive_dch(uint64_t *origin,unsigned dl_code,struct lab_echo *echo,b
 		}
 		if (reply) {
 			if (allow_udp) {
-				if (allow_http && tb[0]>>4==4 && !(tb[0]&8)) echo->rb5_status=true;
+				if ((allow_http && tb[0]>>4==4 && !(tb[0]&8)) ||
+				    (allow_relay && tb[0]==0x40)) echo->rb5_status=true;
 				if (allow_tcp && tb[0]>>4==4 && (tb[0]&8))
 					P("TCP_RB5 sn=%u expected=%u\n",((tb[0]&7)<<9)|(tb[1]<<1)|(tb[2]>>7),lab_tcp_next());
 				result=allow_tcp ? lab_tcp_input(tb) : lab_udp_input(tb);
@@ -472,7 +473,7 @@ static void release_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
 {
 	uint8_t data[LAB_REPLY_MAX];
-	unsigned done=0;
+	unsigned done=0,retries=0;
 	int rc=lab_udp_open(echo->local,0);
 	bool idle=true;
 	while (!rc && done<LAB_RELAY_TURNS) {
@@ -481,7 +482,18 @@ static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct l
 		rc=lab_udp_submit(data,(unsigned)n);
 		if (rc) break;
 		idle=false;
+		echo->rb5_status=false;
 		rc=exchange_dch(d,origin,echo,ECHO_PACKET);
+		/* STATUS with no data may mean the peer missed an uplink block.
+		 * Repeat one frozen train per request, at most twice per session.
+		 * Do not infer a positive ACK from the control block. */
+		if (rc==-ENODATA && echo->rb5_status && retries<2 &&
+		    lab_udp_pending(echo->sn)) {
+			retries++;
+			P("RELAY_RETRY index=%u count=%u\n",done,retries);
+			echo->rb5_status=false;
+			rc=exchange_dch(d,origin,echo,ECHO_PACKET);
+		}
 		if (rc) break;
 		int received=lab_udp_read(data,sizeof data);
 		if (received<=0) { rc=received ? received : -EBADMSG; break; }

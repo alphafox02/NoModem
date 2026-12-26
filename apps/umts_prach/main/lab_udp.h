@@ -12,6 +12,7 @@ int lab_udp_send(unsigned bytes);
 enum { LAB_SENSOR_MAX=52, LAB_REPLY_MAX=128, LAB_RELAY_TURNS=8 };
 int lab_udp_submit(const uint8_t *data,unsigned bytes);
 int lab_udp_read(uint8_t *data,unsigned capacity);
+bool lab_udp_pending(unsigned next_dl);
 unsigned lab_udp_blocks(void);
 unsigned lab_udp_ack(void);
 int lab_udp_packet(unsigned index,uint8_t tb[48]);

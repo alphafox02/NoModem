@@ -473,6 +473,14 @@ int lab_udp_submit(const uint8_t *data,unsigned bytes)
     return send_payload(bytes);
 }
 
+/* No second socket send. Regenerate the same AM blocks only if no
+ * response segment has been accepted and neither cursor advanced. */
+bool lab_udp_pending(unsigned next_dl)
+{
+    return fd>=0 && from_app && ready && !unread && !rx.seen &&
+           !response_length && next_dl==dl_sn;
+}
+
 int lab_udp_read(uint8_t *data,unsigned capacity)
 {
     if (!data) return -EINVAL;

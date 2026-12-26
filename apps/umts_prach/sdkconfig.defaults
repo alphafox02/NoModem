@@ -1,0 +1,28 @@
+# S31 lab probe settings
+# one factory image that fills the flash (partitions.csv)
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# flash: dio (qio in sdkconfig.lte): any WROOM module
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+# CONFIG_ESPTOOLPY_FLASHMODE_QIO is not set
+# Wi-Fi is brought up only to warm and tune the RF PHY (no packet traffic), so the
+# default ten static receive buffers waste DMA RAM the esp_sdr ring needs. Trim hard, and
+# drop the AMPDU reorder/block-ack buffers entirely: there is no Wi-Fi traffic to reorder,
+# so those DMA buffers are dead weight that the 64 KB esp_sdr receive ring needs instead.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=5120
+# Use the component TLSF heap, not the ROM copy: the ROM implementation keeps its control
+# structures in an SRAM block, leaving no contiguous internal DRAM for the 64 KB esp_sdr
+# receive ring after the radio starts. The component heap frees that block (same as the LTE apps).
+CONFIG_HEAP_TLSF_USE_ROM_IMPL=n
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# CONFIG_ESPTOOLPY_FLASHSIZE_4MB is not set
+
+# Optional external memory for precomputed registration slices.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y

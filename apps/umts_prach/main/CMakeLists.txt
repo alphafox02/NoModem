@@ -1,0 +1,1 @@
+idf_component_register(SRCS "probe.c" "lab_echo.c" "lab_udp.c" "../../lab_shell.c" INCLUDE_DIRS "." "../.." REQUIRES esp_driver_uart esp_sdr sdr_os umts_prach umts_ccch esp_psram PRIV_REQUIRES umts_lab_sim esp_netif lwip)

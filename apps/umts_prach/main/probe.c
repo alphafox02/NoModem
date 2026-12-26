@@ -1470,6 +1470,9 @@ static void reset_wired_access(void)
 	relay_released=false;
 	last_rx=0;
 	fired=played=setup_valid=prepared=false;
+	/* prepare_followup consumes this permission once per connection.
+	 * Only a cleanly released wired relay can arm the next Setup Complete. */
+	allow_complete=allow_relay && allow_packet;
 	step=REQUEST;
 	packet_hint=0;
 	fach_pages=0;

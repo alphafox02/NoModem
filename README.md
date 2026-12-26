@@ -19,7 +19,7 @@ ESP32-S3-WROOM-1U;<br>its extra parts only helped debugging. Tried another board
 
 ## Progress
 
-**4G works in our lab, as a phone and as a small cell. 5G has started. 3G has not.**
+**4G works in our lab, as a phone and as a small cell. 5G has started. 3G has an experimental start on the ESP32-S31.**
 
 **Phone** = the S3 joins a cell. **Cell** = phones join the S3.
 
@@ -58,6 +58,7 @@ ESP32-S3-WROOM-1U;<br>its extra parts only helped debugging. Tried another board
 - **Several phones (🟡):** two tried in the lab, requests get lost. Not in the published code.
 - **4G cell:** tested with one Android phone. The cell itself answers ping and DNS; it does not pass on internet traffic yet.
 - **4G phone, 10 MHz:** some marks come from the first public version. Its new code has so far run only on our own test cell.
+- **3G (experimental, ESP32-S31):** a separate, lab-only stack on the S31 reaches a 3G packet data connection — attach with a software SIM, an IP address, and UDP, TCP and a short HTTP exchange — against a matching, modified cell in the shielded lab. The scorecard above is the S3; this work is scoped in [ESP32-S31](docs/esp32s31.md).
 - **Widths (–):** 4G has no 30 MHz cells. 3G cells are always 5 MHz wide.
 
 </details>
@@ -407,7 +408,7 @@ NoModem has no token or coin. Any crypto using its name isn't mine.
 - [How it works](docs/how-it-works.md): the parts and how a connection is set up.
 - [Sockets over LTE](docs/sockets.md): the API (`lte_netif_*`), events and limits for your own app.
 - [Roadmap](docs/roadmap.md): what comes next.
-- [ESP32-S31](docs/esp32s31.md): the scanner, plus lab-tested LTE with DNS, UDP and TCP at 10 MHz.
+- [ESP32-S31](docs/esp32s31.md): the scanner, lab-tested LTE with DNS, UDP and TCP at 10 MHz, and an experimental WCDMA (3G) stack.
 
 <details>
 <summary><b>Limits</b></summary>
@@ -417,7 +418,7 @@ NoModem has no token or coin. Any crypto using its name isn't mine.
   The random access follows the cell's settings (preamble made on the chip; PRACH configurations 0-15).
 - **Boards:** tested on our ESP32-S3-WROOM-1U board. Any ESP32-S3 with 4 MB flash or more should work (same chip
   and radio); modules with octal flash may need another flash mode in `menuconfig`. The ESP32-S31 supports the
-  scanner and experimental 10 MHz lab operation ([ESP32-S31](docs/esp32s31.md)).
+  scanner, experimental 10 MHz lab LTE, and an experimental WCDMA (3G) stack ([ESP32-S31](docs/esp32s31.md)).
 - **Crystal correction per board:** run the scanner once (it stores the value), or set `LTE_BOARD_XTAL_PPB`.
 - **The scanner** received cells in bands 1, 3 and 7 so far. The radio also tunes to 1840-1880, 1930-2020,
   2110-2200, 2350-2360 and 2620-2690 MHz (all or part of bands 2, 4, 23, 25, 30, 66, 70): untested. It names TDD

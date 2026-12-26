@@ -60,6 +60,7 @@ enum {
 	/* AMD PDUs kept: one SDU's, or a DRB session's previous and current query's. */
 	S3_LTE_RLC_RETX_PDUS = 40,
 	S3_LTE_RLC_RETX_QUEUE = 4,	/* NACKed PDUs or byte ranges waiting */
+	S3_LTE_RLC_POLLS = 4,		/* t-PollRetransmit expiries per SDU */
 	S3_LTE_RLC_RETX_LOG = 4,	/* log rows ("RLC resend" lines) */
 	S3_LTE_RLC_MAX_RETX = 4,	/* retransmissions of one AMD PDU (maxRetxThreshold here) */
 	S3_LTE_RLC_RESEND = 1, S3_LTE_RLC_RESEND_SEGMENT = 2, S3_LTE_RLC_RESEND_LSF = 4,
@@ -89,6 +90,8 @@ struct s3_lte_rlc_retx {
 	uint16_t status_at;	/* after_msg4 + 1 of the last STATUS that queued a NACK, 0 none */
 	/* DRB session: PDUs starting below base belong to the previous SDU (prev); start[] is relative to base. */
 	uint8_t base;
+	uint8_t polls;		/* SRB1 poll expiries for the current SDU */
+	uint16_t poll_at;	/* delta + 1 when the poll started, zero if stopped */
 	const uint8_t *prev;
 	uint8_t start[S3_LTE_RLC_RETX_PDUS + 1];	/* PDCP offset where PDU k began; start[pdus]: end */
 	uint8_t count[S3_LTE_RLC_RETX_PDUS];		/* retransmissions queued per PDU */
@@ -167,6 +170,13 @@ bool s3_lte_knock_left(unsigned stops, unsigned after_msg4, unsigned window);
 bool s3_lte_knock_due(unsigned stops, bool bearer, bool done, unsigned noseed_run,
 		      unsigned answer_at, unsigned after_msg4, unsigned window);
 
+/* The radio bearer whose transmitter the next uplink grant serves. Pure: no radio, no log. SRB2 when it has data,
+ * then SRB1 when it owes anything (data, STATUS, resends, a block asked again), else the bearer once it is up.
+ * status_first: the bearer's STATUS (due or queued) before both: the eNodeB stops polling for it after 0.3-2 s and
+ * the bearer's downlink is dead from then on. */
+enum s3_lte_ul_rb { S3_LTE_UL_SRB1, S3_LTE_UL_SRB2, S3_LTE_UL_DRB };
+enum s3_lte_ul_rb s3_lte_ul_pick(bool srb2, bool srb1, bool drb_up, bool drb_status, bool status_first);
+
 /* A session of up to S3_LTE_SESSION_MAX DNS queries on one bearer: query j is due at t0 + TICK * j and starts
  * once the previous one is sent and answered, or REPLY_MS after it was sent. Ends at s3_lte_session_end.
  * Pure: no radio, no log. */
@@ -232,6 +242,10 @@ int s3_lte_srb1_queue(struct s3_lte_srb1_tx *tx, const uint8_t *pdcp, size_t len
 /* s3_lte_srb1_queue() on a copy in store (lives as long as the SDU). -ENOSPC: too big. */
 int s3_lte_srb1_queue_copy(struct s3_lte_srb1_tx *tx, uint8_t *store, size_t capacity,
 			   const uint8_t *pdcp, size_t length);
+/* Apply the full peer STATUS including segment ranges. Return the number of PDUs waiting. */
+unsigned s3_lte_srb1_acked(struct s3_lte_srb1_tx *tx, const struct s3_lte_rlc_status *status, unsigned delta);
+/* Queue the last PDU on t-PollRetransmit expiry. Returns 1 for a new poll. */
+int s3_lte_srb1_tick(struct s3_lte_srb1_tx *tx, unsigned delta, unsigned t_poll);
 /* SRB1: queue the AMD PDU nack_sn on tx->retx, then drop the ACKed blocks. Returns the PDUs waiting. */
 unsigned s3_lte_srb1_nacked(struct s3_lte_srb1_tx *tx, unsigned nack_sn, unsigned delta);
 /* Queue an SRB1 reply into the unused store slot and keep the previous reply's PDUs in r; blocks abandoned at

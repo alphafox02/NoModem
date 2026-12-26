@@ -517,6 +517,13 @@ bool s3_lte_knock_due(unsigned stops, bool bearer, bool done, unsigned noseed_ru
 	       (noseed_run >= 2 || (answer_at && after_msg4 >= answer_at));
 }
 
+enum s3_lte_ul_rb s3_lte_ul_pick(bool srb2, bool srb1, bool drb_up, bool drb_status, bool status_first)
+{
+	if (drb_up && drb_status && status_first) return S3_LTE_UL_DRB;
+	if (srb2) return S3_LTE_UL_SRB2;
+	return srb1 || !drb_up ? S3_LTE_UL_SRB1 : S3_LTE_UL_DRB;
+}
+
 void s3_lte_session_start(struct s3_lte_session *s, unsigned queries, unsigned now)
 {
 	*s = (struct s3_lte_session){.queries = (uint8_t)queries, .started = 1, .t0 = (uint16_t)now};
@@ -747,6 +754,7 @@ int s3_lte_srb1_queue_carry(struct s3_lte_srb1_tx *tx, struct s3_lte_rlc_retx *r
 	if (ret) return ret;
 	if (tx->retx == r && prev) {
 		s3_lte_rlc_retx_carry(r, tx->next_sequence, prev, (unsigned)prev_size);
+		r->poll_at = r->polls = 0;
 	} else {
 		*r = (struct s3_lte_rlc_retx){.enabled = true, .first_sn = (uint16_t)tx->next_sequence};
 		tx->retx = r;
@@ -761,6 +769,39 @@ unsigned s3_lte_listen_next(unsigned earliest, uint8_t *covered)
 	while (*covered & (1U << (t % 8U))) t++;
 	*covered |= (uint8_t)(1U << (t % 8U));
 	return t;
+}
+
+unsigned s3_lte_srb1_acked(struct s3_lte_srb1_tx *tx, const struct s3_lte_rlc_status *status, unsigned delta)
+{
+	struct s3_lte_rlc_retx *r = tx->retx;
+	if (!status->nacks && status->ack_sn == tx->next_sequence && tx->submitted == tx->length) {
+		(void)s3_lte_srb1_delivered(tx);	/* All through: nothing to resend, no more polls */
+		if (r) r->queued = 0, r->polls = S3_LTE_RLC_POLLS;
+	}
+	if (!r) return 0;	/* the first PDU keeps no record */
+	s3_lte_rlc_retx_status(r, status, delta);
+	if (!r->queued) return 0;
+	s3_lte_srb1_drop_acked(tx);
+	return r->queued;
+}
+
+int s3_lte_srb1_tick(struct s3_lte_srb1_tx *tx, unsigned delta, unsigned t_poll)
+{
+	struct s3_lte_rlc_retx *r = tx->retx;
+	int ret = 0;
+	if (!r) return 0;
+	if (!r->pdus || r->queued || tx->submitted < tx->length || r->polls >= S3_LTE_RLC_POLLS) {
+		r->poll_at = 0;
+	} else if (!r->poll_at) {
+		r->poll_at = (uint16_t)(delta + 1U);	/* the SDU's last PDU (P = 1) or resend is out */
+	} else if (delta + 1U >= r->poll_at + t_poll) {
+		const unsigned k = r->pdus - 1U;
+		r->poll_at = 0;
+		r->polls++;
+		ret = s3_lte_rlc_retx_queue(r, (r->first_sn + k) & 1023U, k, 0, r->start[k + 1] - r->start[k], delta, true) > 0;
+	}
+	if ((r->queued != 0) != r->armed) s3_lte_srb1_resend_arm(tx, r->queued != 0);
+	return ret;
 }
 
 unsigned s3_lte_srb1_nacked(struct s3_lte_srb1_tx *tx, unsigned nack_sn, unsigned delta)

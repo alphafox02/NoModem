@@ -566,7 +566,7 @@ static void answer(struct rach_dl_state *dl, uint32_t sf)
 	if (n <= 0) return;
 	/* Un-ACKed blocks of what we sent before are owed as RLC resends; its PDUs stay for the eNB's NACKs. */
 	(void)s3_lte_srb1_queue_carry(&a.tx, &a.s1retx, (uint8_t *const[]){dl->sdu, a.s1prev}, dl->reply, (size_t)n,
-				      true);
+				      sf - a.msg4_sf, true);
 	memset(dl->reply, 0, sizeof(dl->reply));
 	a.auths += ev.reply == S3_LTE_REPLY_AUTH_RESPONSE;
 	if (ev.reply == S3_LTE_REPLY_AUTH_RESPONSE) reach(st_auth);
@@ -583,14 +583,22 @@ static bool dl_mac(struct rach_dl_state *dl, uint32_t sf, int length)
 
 	if (r.ta >= 0) a.ta += r.ta - 31;
 	if (r.kind != S3_LTE_SRB1_RX_NONE) reach(st_complete); /* SRB1 traffic: the eNB has our SetupComplete */
-	a.s1nacks += r.status.nacks > 0U;
-	if (r.kind & S3_LTE_SRB1_RX_STATUS) (void)s3_lte_srb1_acked(&a.tx, &r.status, sf - a.msg4_sf);
 	struct s3_lte_dl_mac mac;
 	const int sdus = s3_lte_dl_mac_demux(dl->tb, (size_t)length, &mac);
 
 	for (int i = 0; i < sdus; i++) {
 		const struct s3_lte_dl_sdu *sdu = &mac.sdu[i];
 
+		/* The shared RX summary retains only the first NACK. The 20 MHz
+		 * resend queue needs every NACK and its optional segment offsets. */
+		if (sdu->lcid == S3_LTE_LCID_SRB1 && sdu->size && !s3_lte_rlc_is_data(sdu->bytes, sdu->size)) {
+			struct s3_lte_rlc_status status;
+
+			if (!s3_lte_rlc_status_parse(sdu->bytes, sdu->size, &status)) {
+				a.s1nacks += status.nacks > 0U;
+				(void)s3_lte_srb1_acked(&a.tx, &status, sf - a.msg4_sf);
+			}
+		}
 		if (sdu->lcid > 2U && sdu->lcid <= 10U) data_bytes += sdu->size; /* a DRB */
 		if (sdu->lcid != 2U || sdu->size < 2U || !(sdu->bytes[0] & 0x80U)) continue; /* an AMD PDU on SRB2 */
 		const uint16_t sn = (uint16_t)((sdu->bytes[0] & 3U) << 8 | sdu->bytes[1]);
@@ -784,7 +792,7 @@ static void reply_watch(uint32_t sf)
 		const bool next = answered || (a.q_end != 0U && delta > a.q_end + 2500U) || delta > a.q_start[k] + 4000U;
 
 		a.q_over = next && k + 1U >= queries;
-		const int n = next && !a.q_over ? s3_softsim_udp_next() : 0;
+		const int n = next && !a.q_over ? s3_softsim_udp_next(delta) : 0;
 
 		if (n > 0) {
 			dns_queries++;
@@ -893,7 +901,7 @@ static void session(struct rach_dl_state *dl, unsigned window_ms)
 		/* Knock on a PDCCH order, or after two SRs without a DCI 0 and a listen with no DCI for us. */
 		const bool order = a.order_at > a.heard;
 		const bool due = a.stage >= st_complete && a.knocks < knock_max && sf > a.last_sr + sr_answer_sf &&
-				 s3_lte_knock_due(a.revived, true, order ? 2U : a.noseed, sf - a.msg4_sf, window_ms);
+				 s3_lte_knock_due(a.revived, true, false, order ? 2U : a.noseed, 0, sf - a.msg4_sf, window_ms);
 
 		if (due && !order && alive()) {
 			a.noseed = 0; /* alive: two more SRs before the next knock */

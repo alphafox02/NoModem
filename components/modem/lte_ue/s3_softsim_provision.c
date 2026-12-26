@@ -154,6 +154,13 @@ int s3_softsim_hold_next(unsigned k, unsigned delta)
 				 slot + S3_LTE_PDCP_DRB_HEADER, n, k, delta);
 }
 
+int s3_softsim_udp_next(unsigned delta)
+{
+	static uint8_t slot[2][S3_LTE_UP_UL_BYTES];
+
+	return s3_lte_up_dns_next(&up_state, &session()->as, slot[up_state.query & 1U], delta);
+}
+
 void s3_softsim_udp_swap(struct s3_lte_srb1_tx *tx)
 {
 	s3_lte_up_swap_tx(&up_state, tx);

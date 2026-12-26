@@ -88,7 +88,7 @@ static unsigned login(unsigned grant, uint64_t drop, unsigned status_drop, unsig
 				(void)s3_lte_srb1_queue_copy(&ue.tx, ue.store[0], 40, r, sizes[answered]);
 			} else {
 				(void)s3_lte_srb1_queue_carry(&ue.tx, &ue.rec, (uint8_t *const[]){ue.store[0], ue.store[1]}, r,
-							      sizes[answered], true);
+							      sizes[answered], t, true);
 			}
 			answered++;
 		}
@@ -236,7 +236,7 @@ static void two_sdus(void)
 		}
 		s3_lte_srb1_rx_mac(&rx, mac, at, &r);
 		ok = ok && r.kind == kind && r.rlc == (int)data && rx.pdus == data &&
-		     (!(kind & S3_LTE_SRB1_RX_STATUS) || r.status.ack_sn == 1);
+		     (!(kind & S3_LTE_SRB1_RX_STATUS) || (r.status == 0 && r.sn == 1));
 	}
 	check(ok, "a STATUS and data, or two PDUs, in one transport block: all taken");
 }

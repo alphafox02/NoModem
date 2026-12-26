@@ -214,6 +214,8 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 #ifndef S3_LTE_UE_BAND
 #define S3_LTE_UE_BAND 1
 #endif
+/* mhz20 updates the advertised band from SIB1. */
+extern uint8_t s3_lte_ue_band;
 
 /* What a reply (or follow-up) PDU carries. */
 enum s3_lte_srb_reply {

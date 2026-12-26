@@ -188,6 +188,9 @@ int s3_lte_up_start(struct s3_lte_up *up, const struct s3_lte_bearer *bearer,
 int s3_lte_up_dns_query(struct s3_lte_up *up, const struct s3_lte_as_sec *as, const char *name,
 			uint16_t id, uint16_t sport, uint16_t ip_id);
 
+/* Queue the next DNS query on the same bearer, retaining the last query for retransmission. */
+int s3_lte_up_dns_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot, unsigned delta);
+
 /* Keep the query's AMD PDUs for RLC retransmission: a DRB STATUS then queues each NACK_SN up to
  * S3_LTE_RLC_MAX_RETX times. */
 void s3_lte_up_resend_start(struct s3_lte_up *up);
@@ -300,6 +303,9 @@ bool s3_softsim_udp_status_due(unsigned delta);
 
 /* The DRB's STATUS PDU (s3_lte_up_status) once a query is out, else 0. */
 int s3_softsim_udp_status(uint8_t *out, size_t capacity);
+
+/* Alternate two DNS slots and timestamp any displaced HARQ blocks. */
+int s3_softsim_udp_next(unsigned delta);
 
 /* The session's user plane (rach_dl_listen reads and drives it). */
 struct s3_lte_up *s3_softsim_udp(void);

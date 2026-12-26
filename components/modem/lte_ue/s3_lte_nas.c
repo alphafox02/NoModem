@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <string.h>
 
+uint8_t s3_lte_ue_band = S3_LTE_UE_BAND;
+
 enum {
 	emm_discriminator = 0x07,
 	protected_header = 6,	/* Security header type, MAC, sequence number. */
@@ -756,7 +758,7 @@ int s3_lte_srb1_answer(struct s3_lte_srb1_session *s, const struct s3_softsim_pr
 		n = s3_lte_rrc_ue_capability_enquiry(rrc, rrc_size, &transaction, &rats);
 		if (n) break;
 		ev->info = rats;
-		n = s3_lte_rrc_ue_capability_information(transaction, S3_LTE_UE_BAND, rats & 1U,
+		n = s3_lte_rrc_ue_capability_information(transaction, s3_lte_ue_band, rats & 1U,
 							 rrc_reply, sizeof(rrc_reply));
 		if (n > 0) n = srb_pdu(s, 1, rrc_reply, (size_t)n, true, out, capacity, &ev->ul_sn);
 		if (n > 0) ev->reply = S3_LTE_REPLY_UE_CAPABILITY;

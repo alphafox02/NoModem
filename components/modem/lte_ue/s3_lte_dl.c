@@ -869,7 +869,9 @@ int s3_lte_srb1_rx_mac(struct s3_lte_srb1_rx *rx, const uint8_t *pdu, size_t siz
 			continue;
 		}
 		result->kind |= S3_LTE_SRB1_RX_DATA;
-		result->rlc = (int8_t)s3_lte_rlc_am_rx_pdu(&rx->rlc, srb1->bytes, srb1->size, srb1_deliver, rx);
+		const int rc = s3_lte_rlc_am_rx_pdu(&rx->rlc, srb1->bytes, srb1->size, srb1_deliver, rx);
+		/* Count all delivered SDUs while retaining the first error. */
+		if (result->rlc >= 0) result->rlc = (int8_t)(rc < 0 ? rc : result->rlc + rc);
 	}
 	return sdus;
 }

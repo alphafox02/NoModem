@@ -317,6 +317,16 @@ int s3_lte_up_ip_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint
 	return up_next_take(up, slot, n, k, delta);
 }
 
+int s3_lte_up_dns_next(struct s3_lte_up *up, const struct s3_lte_as_sec *as, uint8_t *slot, unsigned delta)
+{
+	const unsigned k = up->query + 1U;
+	if (up->state == S3_LTE_UP_IDLE || k >= S3_LTE_UP_QUERIES_MAX) return -EINVAL;
+	if (up->tx.submitted < up->tx.length) return -EBUSY;
+	const int n = up_build(up, as, slot, S3_LTE_UP_DNS_NAME, (uint16_t)(up->dns_id + k), up->sport,
+			       (uint16_t)(up->ul_count * 7919U));
+	return n < 0 ? n : up_next_take(up, slot, n, k, delta);
+}
+
 void s3_lte_up_resend_start(struct s3_lte_up *up)
 {
 	if (!up) return;

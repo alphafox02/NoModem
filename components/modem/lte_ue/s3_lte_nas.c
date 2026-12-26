@@ -9,7 +9,7 @@ uint8_t s3_lte_ue_band = S3_LTE_UE_BAND;
 enum {
 	emm_discriminator = 0x07,
 	protected_header = 6,	/* Security header type, MAC, sequence number. */
-	auth_request_size = 36,
+	auth_request_size = S3_LTE_NAS_AUTH_REQUEST_BYTES,
 	auts_iei = 0x30,
 	auts_size = 14,
 	imeisv_request_iei = 0xc0,
@@ -250,6 +250,7 @@ int s3_lte_nas_security_mode(struct s3_lte_nas_sec *sec, const uint8_t *nas, siz
 				sec->ul_count = 0;
 				sec->dl_count = 0;
 			}
+			wipe(&sec->auth_retry, sizeof(sec->auth_retry));
 			sec->state = S3_LTE_NAS_SEC_ACTIVE;
 			if (((count + 1U) & 0xffffffU) > sec->dl_count) sec->dl_count = (count + 1U) & 0xffffffU;
 			uint8_t plain[2 + imeisv_ie_size];
@@ -473,6 +474,18 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 		goto out;
 	}
 
+	/* A lost response can cause an exact request retransmission before
+	 * Security Mode. A second SIM transaction would consume the same SQN.
+	 * Other messages, including protected requests, follow the usual path. */
+	const bool plain_auth = sec && profile && sequence && !msg->security &&
+				msg->type == S3_LTE_EMM_AUTHENTICATION_REQUEST && size == auth_request_size;
+	if (plain_auth && sec->state == S3_LTE_NAS_SEC_PENDING && sec->auth_retry.valid &&
+	    sec->ksi == msg->ksi && !memcmp(sec->auth_retry.network, sec->sn_id, sizeof(sec->sn_id)) &&
+	    !memcmp(sec->auth_retry.request, nas, size)) {
+		n = s3_lte_nas_auth_response(sec->auth_retry.res, sizeof(sec->auth_retry.res), reply, capacity);
+		if (n > 0 && auth) *auth = S3_LTE_NAS_AUTH_OK;
+		return n;
+	}
 	uint8_t security = msg->security, sqn = msg->sqn, integrity = msg->integrity;
 	n = s3_lte_nas_handle_dl(body, body_size, profile, sequence, &response, msg, reply,
 				 capacity);
@@ -483,7 +496,15 @@ int s3_lte_nas_answer_sec(const uint8_t *nas, size_t size,
 		bool ok = reply[1] == S3_LTE_EMM_AUTHENTICATION_RESPONSE;
 		if (auth) *auth = ok ? S3_LTE_NAS_AUTH_OK : reply[2];
 		/* Keep K_ASME, never CK/IK: AUTN starts with SQN xor AK. */
-		if (ok && sec) s3_lte_nas_sec_from_aka(sec, response.ck, response.ik, msg->autn, msg->ksi);
+		if (ok && sec) {
+			s3_lte_nas_sec_from_aka(sec, response.ck, response.ik, msg->autn, msg->ksi);
+			if (plain_auth) {
+				memcpy(sec->auth_retry.request, nas, size);
+				memcpy(sec->auth_retry.network, sec->sn_id, sizeof(sec->sn_id));
+				memcpy(sec->auth_retry.res, response.res, sizeof(response.res));
+				sec->auth_retry.valid = true;
+			}
+		}
 	}
 	wipe(&response, sizeof(response));
 out:

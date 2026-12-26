@@ -62,7 +62,7 @@ enum { S3_LTE_NAS_DIR_UL = 0, S3_LTE_NAS_DIR_DL = 1, S3_LTE_NAS_BEARER = 0 };
 enum { S3_LTE_EEA0 = 0, S3_LTE_EEA2 = 2, S3_LTE_EIA2 = 2 };
 
 /* Deciphered DL NAS (an Attach Accept stays well below this). */
-enum { S3_LTE_NAS_SEC_PLAIN_BYTES = 256 };
+enum { S3_LTE_NAS_SEC_PLAIN_BYTES = 256, S3_LTE_NAS_AUTH_REQUEST_BYTES = 36 };
 
 struct s3_lte_nas_sec {
 	uint8_t kasme[32];
@@ -73,6 +73,12 @@ struct s3_lte_nas_sec {
 	uint8_t state;		/* enum s3_lte_nas_sec_state */
 	uint8_t ksi;		/* NAS key set identifier (TSC and KSI) of the K_ASME. */
 	uint8_t eea, eia;	/* Selected algorithms once active. */
+	/* Only while waiting for Security Mode after a validated plain request.
+	 * Cleared with this context, including when the SIM changes. */
+	struct {
+		uint8_t request[S3_LTE_NAS_AUTH_REQUEST_BYTES], res[8], network[3];
+		bool valid;
+	} auth_retry;
 	/* Configuration, set by the owner; kept by s3_lte_nas_sec_clear(). */
 	uint8_t sn_id[3];	/* Serving network identity for K_ASME. */
 	uint8_t ue_eea, ue_eia;	/* UE network capability octets sent in the Attach Request. */

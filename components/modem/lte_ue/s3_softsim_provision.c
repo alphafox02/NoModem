@@ -35,7 +35,7 @@ static void sqn_reset(void)
 
 /* One attach's SRB1 session (NAS/AS security, PDCP COUNTs, bearer) in RTC slow memory; CK, IK, K_eNB never kept.
  * Serving network defaults to menuconfig's PLMN (LTE_CELL_MCC/MNC) until SIB1's is set. */
-#define SESSION_MAGIC 0x53524232U /* "SRB2" */
+#define SESSION_MAGIC 0x53524233U /* "SRB3": NAS pending authentication retry state */
 static SDR_RTC_NOINIT struct {
 	uint32_t magic;
 	struct s3_lte_srb1_session s;

@@ -179,7 +179,16 @@ static void same_rand(void)
 	check(a > 0 && tower_emm_verify_auth_response(&av, first, (size_t)a) == 1, "Authentication Response, RES right");
 	check(b == a && !memcmp(first, again, (size_t)a) && !memcmp(kasme, sec.kasme, sizeof(kasme)) &&
 	      sec.state == S3_LTE_NAS_SEC_PENDING, "the same request again: the same RES, K_ASME kept (no synch failure)");
+	/* A different AUTN with the same RAND is not a retransmission. */
+	if (n == S3_LTE_NAS_AUTH_REQUEST_BYTES) {
+		nas[n - 1] ^= 1;
+		int changed = s3_lte_nas_answer_sec(nas, (size_t)n, &sim, &seq, &sec, NULL, &msg, &auth,
+						      again, sizeof(again));
+		check(changed > 1 && again[1] == S3_LTE_EMM_AUTHENTICATION_FAILURE, "changed request goes to the SIM");
+		nas[n - 1] ^= 1;
+	}
 	s3_lte_nas_sec_clear(&sec);
+	check(!sec.auth_retry.valid, "clearing the context expires the pending response");
 	const int c = s3_lte_nas_answer_sec(nas, (size_t)n, &sim, &seq, &sec, NULL, &msg, &auth, again, sizeof(again));
 	check(c > 1 && again[1] == S3_LTE_EMM_AUTHENTICATION_FAILURE, "after the keys are gone: to the USIM (SQN replay)");
 }

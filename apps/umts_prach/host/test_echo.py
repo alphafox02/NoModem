@@ -72,6 +72,29 @@ class EchoTest(unittest.TestCase):
                 lib.lab_echo_status(signalling,next_sn,buf)
                 self.assertEqual(bytes(buf),bytes.fromhex(header)+bytes(45))
 
+    def test_wired_udp_peer(self):
+        # Both packets have valid checksums. Only the configured lab peer
+        # is permitted, even when the other endpoint uses the same port.
+        src = Path(__file__).resolve().parents[1]/'main/lab_echo.c'
+        with tempfile.TemporaryDirectory() as tmp:
+            for tunnel in (0, 1):
+                libpath = Path(tmp)/f'peer{tunnel}.so'
+                subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+                                '-DUMTS_WIRED_RELAY=1', f'-DCONFIG_UMTS_WIRED_TUNNEL_PEER={tunnel}',
+                                str(src), '-o', str(libpath)], check=True)
+                lib = ct.CDLL(str(libpath))
+                lib.lab_udp_ipv4.restype = ct.c_bool
+                local = bytes([192, 168, 99, 1])
+                for host in (1, 2):
+                    peer = bytes([192, 0, 2, host])
+                    ip = bytearray(struct.pack('!BBHHHBBH4s4s', 0x45, 0, 30, 123, 0x4000,
+                                               62, 17, 0, peer, local))
+                    ip[10:12] = struct.pack('!H', checksum(ip))
+                    udp = bytearray(struct.pack('!HHHH', 39031, 39032, 10, 0) + b'OK')
+                    udp[6:8] = struct.pack('!H', checksum(peer+local+bytes([0, 17, 0, 10])+udp))
+                    self.assertEqual(lib.lab_udp_ipv4(bytes(ip+udp), 30, local, b'OK', True),
+                                     host == 2-tunnel)
+
     def test_udp(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'udp.so'

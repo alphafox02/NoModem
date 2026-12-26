@@ -4,7 +4,8 @@ Experimental host-assisted test for the isolated, attenuated OpenBTS lab. It use
 
 The separate S31 Ethernet relay can opt into [on-board acquisition](../../components/common/umts_acquire/README.md).
 That build queues one Ethernet packet and uses the board's own broadcast decoder
-and clock to start a single lab session. This app retains the host-controlled shell.
+and clock to start a lab session. The relay can optionally rearm after a clean
+release. This app retains the host-controlled shell.
 
 ## Build and validate
 

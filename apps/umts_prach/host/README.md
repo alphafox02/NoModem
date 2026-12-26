@@ -2,7 +2,9 @@
 
 ## Offline checks
 
-From this directory, build the decoder with a C11 compiler and run its Python 3 tests.
+From the repository root, run `sh scripts/test_umts_host.sh` with a GNU C11 compiler, Python 3, NumPy, SciPy and pyserial. The UDP relay tests use IPv4 loopback. No board, radio, OpenBTS tree or ESP-IDF installation is needed. This builds the host decoder and runs the C and Python regression tests. The fixed lab vectors cover selected messages and the preamble. The optional OpenBTS comparisons cover more cases and check interoperability independently.
+
+To run only the broadcast decoder checks from this directory, use the following commands.
 
     ./build-beacon.sh
     python3 -B test_beacon.py

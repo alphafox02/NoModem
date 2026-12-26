@@ -1,10 +1,12 @@
-# Build check for the ESP32-S31 (docs/esp32s31.md): every app, with ESP-IDF master (the S31 is a preview
+# Build check for the ESP32-S31 (docs/esp32s31.md): default apps and the public test profile, with ESP-IDF master (the S31 is a preview
 # target there). Nothing is released. Runs on pull requests that touch the code, or by hand.
 name: build esp32s31
 on:
   workflow_dispatch:
   pull_request:
     paths: ["apps/**", "components/**", "third_party/**", ".github/workflows/build-esp32s31.yml"]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,13 +14,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [cell_scan, lte_sockets, mhz20]
+        app: [cell_scan, lte_sockets, mhz20, umts_scan, umts_refill, umts_prach, umts_prach_public]
     steps:
       - uses: actions/checkout@v4
       - name: Build ${{ matrix.app }}
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
-          cd apps/${{ matrix.app }}
-          idf.py --preview -B build set-target esp32s31
-          idf.py -B build build
+          app=${{ matrix.app }}
+          cd "apps/${app%_public}"
+          if [ "$app" = umts_prach_public ]; then
+            mkdir -p build
+            cp sdkconfig.public-test build/sdkconfig
+          fi
+          idf.py --preview -B build -DSDKCONFIG="$PWD/build/sdkconfig" -DIDF_TARGET=esp32s31 build
+          if [ "$app" = umts_prach_public ]; then
+            grep -qx CONFIG_UMTS_PUBLIC_LAB_SIM=y build/sdkconfig
+          elif [ "$app" = umts_prach ]; then
+            grep -qx '# CONFIG_UMTS_PUBLIC_LAB_SIM is not set' build/sdkconfig
+          fi

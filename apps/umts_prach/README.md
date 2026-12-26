@@ -1,16 +1,17 @@
 # S31 Band VII PRACH probe
 
-Experimental standalone test for the isolated, attenuated OpenBTS lab. It uses a fixed downlink at 2680 MHz and uplink at 2560 MHz with primary scrambling code 469, scrambling word 0, signature 13 and subchannel 1. The default build omits the software SIM. An opt-in build runs a full data-plane probe over 3G against a public test fixture: packet attach, an assigned IPv4 bearer, ICMP, UDP, DNS, TCP, HTTP over a single connection, an orderly radio release, and an experimental bounded UDP sensor-relay mode. A full UE would read the PRACH parameters from SIB5. This lab implementation uses the values checked in the local OpenBTS configuration and requires the broadcast SIB5 to reassemble.
+Experimental host-assisted test for the isolated, attenuated OpenBTS lab. It uses a fixed downlink at 2680 MHz and uplink at 2560 MHz with primary scrambling code 469, scrambling word 0, signature 13 and subchannel 1. The default build omits the software SIM. An opt-in build runs a full data-plane probe over 3G against a public test fixture: packet attach, an assigned IPv4 bearer, ICMP, UDP, DNS, TCP, HTTP over a single connection, an orderly radio release, and an experimental bounded UDP sensor-relay mode. A full UE would read the PRACH parameters from SIB5. This lab implementation uses the values checked in the local OpenBTS configuration and requires the broadcast SIB5 to reassemble.
 
 ## Build and validate
 
-From the repository root, after loading ESP-IDF master, run the following.
+Run `sh scripts/test_umts_host.sh` from the repository root for the [offline suite](host/README.md#offline-checks).
+For the default S31 firmware, load ESP-IDF master and run the following from the same root.
 
-    components/common/umts_prach/test/run.sh
     cd apps/umts_prach
-    idf.py -DIDF_TARGET=esp32s31 build
+    idf.py --preview -DIDF_TARGET=esp32s31 build
 
-Set OPENBTS to the local built OpenBTS-UMTS source directory for the C++ comparison. This checks all signatures at three scrambling indexes against the library and public sequence data. It verifies every pulse-shaped sample against an independent floating point calculation. The 25/6 interpolator includes a 25-sample group delay. Full playback uses 17,117 contiguous words, including the shaped edges. The shorter diagnostic covers the detector window only.
+For the optional C++ comparison, set `OPENBTS` to a built OpenBTS-UMTS tree and run
+`sh components/common/umts_prach/test/run.sh` from the repository root. This checks all signatures at three scrambling indexes against the library and public sequence data. It verifies every pulse-shaped sample against an independent floating point calculation. The 25/6 interpolator includes a 25-sample group delay. Full playback uses 17,117 contiguous words, including the shaped edges. The shorter diagnostic covers the detector window only.
 
 ## Receive first
 
@@ -109,7 +110,7 @@ To build a separate image, start in this app directory with the ESP-IDF environm
 
 ```sh
 mkdir build-public && cp sdkconfig.public-test build-public/sdkconfig &&
-    idf.py -B build-public -DSDKCONFIG="$PWD/build-public/sdkconfig" -DIDF_TARGET=esp32s31 build
+    idf.py --preview -B build-public -DSDKCONFIG="$PWD/build-public/sdkconfig" -DIDF_TARGET=esp32s31 build
 ```
 
 Check that the new sdkconfig has CONFIG_UMTS_PUBLIC_LAB_SIM=y. For the existing isolated lab harness only, the explicit host option is `--one-public-sim-conducted-test`. The board must confirm `arm-public-sim`. Raw FACH downloads are disabled. This mode can initiate up to five separate preambles and messages. A positive AICH is required for each message.
@@ -402,3 +403,15 @@ This is a fixed HTTP fixture. It requires exactly the expected headers
 in order, one outbound segment per turn and in-order radio blocks.
 It does not implement redirects, chunked encoding, TLS or public
 Internet access.
+
+## Experimental UDP sensor relay
+
+The public lab image also supports a USB bridge. The PC passes a local UDP datagram to the S31 over USB.
+The board uses its 3G bearer to reach the isolated responder. Each session accepts up to eight requests,
+1–52 bytes each, with replies up to 128 bytes. It carries one outstanding request at a time.
+
+Follow the [conducted setup](host/README.md#conducted-lab-only) and run the matching
+`host/fixtures/ue_relay_lab.py` responder in the isolated namespace. From the host directory,
+`--one-relay-conducted-test` selects the simulated sensor and verifies every transformed reply.
+`--one-sensor-conducted-test` instead takes local UDP input on 127.0.0.1 port 39035.
+Both options transmit. Check the release result separately from the number of delivered datagrams.

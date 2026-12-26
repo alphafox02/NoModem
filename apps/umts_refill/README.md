@@ -2,7 +2,7 @@
 
 This standalone ESP-IDF app runs on a PSRAM-equipped ESP32-S31 at 320 MHz. It reserves the same CPU-accessible SRAM as the PRACH lab app. No Wi-Fi or SDR driver is required. It does not change window ownership or issue a radio command.
 
-The source tree must include `rach_slice_plan` from the refill experiment. Load ESP-IDF master and build in this directory with `idf.py -DIDF_TARGET=esp32s31 build`. The results appear on the USB serial console. The test starts automatically on boot. Installing this app replaces the current app on a single-partition board.
+The source tree must include `rach_slice_plan` from the refill experiment. Load ESP-IDF master and build in this directory with `idf.py --preview -DIDF_TARGET=esp32s31 build`. The results appear on the USB serial console. The test starts automatically on boot. Installing this app replaces the current app on a single-partition board.
 
 ## Interpreting the result
 

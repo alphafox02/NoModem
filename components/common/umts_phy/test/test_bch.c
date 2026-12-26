@@ -25,10 +25,12 @@ int main(void)
 		int ok = umts_bch_decode(sf0, sf1, tb2);
 		printf("  noiseless: CRC %s, TB %s\n", ok ? "OK" : "FAIL",
 		       (ok && !memcmp(tb, tb2, 246)) ? "matches" : "MISMATCH");
+		if (!ok || memcmp(tb, tb2, sizeof tb)) return 1;
 		/* alignment-agnostic path */
-		int sw; int ok2 = umts_bch_decode_either(sf1, sf0, tb2, &sw);
+		int sw = -1; int ok2 = umts_bch_decode_either(sf1, sf0, tb2, &sw);
 		printf("  decode_either(swapped input): CRC %s (swapped=%d), TB %s\n",
 		       ok2 ? "OK" : "FAIL", sw, (ok2 && !memcmp(tb, tb2, 246)) ? "matches" : "MISMATCH");
+		if (!ok2 || sw != 1 || memcmp(tb, tb2, sizeof tb)) return 1;
 	}
 	/* across Eb/N0 */
 	for (double ebno = 5; ebno >= 0; ebno -= 1) {

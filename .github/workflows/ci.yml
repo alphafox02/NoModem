@@ -1,11 +1,11 @@
-# Checks every pull request (and main): the four apps build with ESP-IDF 6.1.1, and the host tests pass.
+# Checks every pull request (and pushes to main and esp32s31): the four apps build with ESP-IDF 6.1.1, and the host tests pass.
 # cell_scan's build also runs no_tx.cmake, so a receive-only scanner that links transmit code fails here.
 # No lab firmware builds or private data in this workflow.
 name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, esp32s31]
 permissions:
   contents: read
 concurrency:
@@ -35,7 +35,7 @@ jobs:
       - name: "cell_scan: candidate priority (scan_keep)"
         working-directory: apps/cell_scan
         run: |
-          cc -std=c11 -Wall -Wextra -Imain -I../../components/common/esp_sdr/include tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
+          cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
       - name: "lte_phy: any-cell PDCCH REG tables vs srsRAN (cell_regs)"
         run: |
@@ -47,6 +47,9 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Icomponents/modem/lte20 scripts/test_lte20_grid.c -o "$RUNNER_TEMP/lte20_grid"
           "$RUNNER_TEMP/lte20_grid"
+
+      - name: "mhz20: SRB1 loss and retransmission checks"
+        run: sh components/modem/lte_ue/host/srb1_loss_test.sh
 
       - name: UMTS offline lab checks
         run: |

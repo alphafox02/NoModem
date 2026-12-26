@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* From apps/cell_scan: cc -std=c11 -Imain -I../../components/common/esp_sdr/include tests/candidates_test.c -o candidates && ./candidates */
+/* From apps/cell_scan: cc -std=c11 -Imain tests/candidates_test.c -o candidates && ./candidates */
 #include <assert.h>
 #include <stdio.h>
 #include "candidates.h"

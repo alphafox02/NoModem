@@ -980,6 +980,48 @@ static void listen(uint64_t ref, unsigned slot_index, unsigned count, enum liste
 	}
 }
 
+#if CONFIG_UMTS_PUBLIC_LAB_SIM
+extern int s31_prach_restart_rx(void);
+
+/* Measure CPICH in three earlier slots on the same frame clock. A preflight
+ * measurement cannot acknowledge a request or alter its timing estimate. */
+static int relay_pilot_check(uint64_t target,unsigned slot)
+{
+	uint64_t origin=target-((uint64_t)36*SDR_CYCLES_PER_US*100+192)/384;
+	for (unsigned i=0;i<3;i++) {
+		unsigned offset=29+24*i;
+		uint64_t at=origin+((uint64_t)offset*SDR_CYCLES_PER_US*2000+1)/3
+		            -(uint64_t)AICH_LEAD*SDR_CYCLES_PER_US/16;
+		size_t room;
+		uint32_t *scratch=esp_sdr_rx_capture_scratch(&room);
+		if (!scratch || room<AICH_EARLY_WORDS) return -ENOMEM;
+		if (aich_prepare(&aich_ref,PSC,(slot+offset)%15)) return -EINVAL;
+		if (sdr_cycles64()>=at) continue;
+		while (sdr_cycles64()+sdr_us_to_cycles(2800)<at) vTaskDelay(1);
+		struct esp_sdr_rx_burst burst;
+		uint64_t trigger;
+		int rc=esp_sdr_rx_capture_into_at(ESP_SDR_RATE_16MSPS,AICH_EARLY_WORDS,
+		                                 scratch,&burst,at,5000,&trigger);
+		if (rc) return rc;
+		struct aich_result r={0};
+		rc=aich_early(burst.words,burst.count,&aich_ref,packet_hint,&r);
+		if (rc) return rc;
+		unsigned outliers=0,energy=0;
+		for (unsigned j=0;j<4096;j++) {
+			int a=(int8_t)(scratch[j]>>12), b=(int8_t)(scratch[j]>>2);
+			energy+=a*a+b*b;
+			if (abs(a)>63 || abs(b)>63) outliers++;
+		}
+		P("RELAY_PILOT attempt=%u score=%d offset=%d power=%u spikes=%u\n",
+		  i+1,(int)(1000*r.pilot),r.offset_samples,energy/4096,outliers);
+		if (r.pilot>=.35f || i==2) break;
+		rc=s31_prach_restart_rx();
+		if (rc) return rc;
+	}
+	return 0;
+}
+#endif
+
 static void access_burst(uint64_t target,bool short_test,int response_slot,enum listen_mode mode)
 {
 	mark(1);
@@ -1013,6 +1055,12 @@ static void access_burst(uint64_t target,bool short_test,int response_slot,enum 
 	P("ONE rc=%d rx=%d lead=%ld elapsed=%ld words=%u hash=%08x\n",
 	  rc,rx,(long)lead,(long)(int32_t)(end-target),words,(unsigned)(mode==MESSAGE ? REQUEST_PREAMBLE_HASH : ready_hash));
 	if (!rc && !rx && mode==MESSAGE) {
+#if CONFIG_UMTS_PUBLIC_LAB_SIM
+		if (allow_relay && relay_pilot_check(target,(unsigned)response_slot)) {
+			P("RELAY_PILOT failed\n");
+			return;
+		}
+#endif
 		uint32_t *bank=esp_sdr_rx_burst_words();
 		if (!bank) { P("No stage buffer\n"); return; }
 		memcpy(bank,slices[0],plan[0].count*4);

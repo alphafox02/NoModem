@@ -381,6 +381,18 @@ int esp_sdr_tx_loop_begin_on(enum esp_sdr_rate rate, uint32_t mhz)
 }
 
 #ifdef S31_PRACH_REUSE
+/* A weak pilot in the lab probe may warrant another RX start before
+ * staging the first RACH slice. Never interrupt a TX session. */
+int s31_prach_restart_rx(void)
+{
+	if (tx_session) return -EBUSY;
+	sdr_mutex_lock(&s31_lock);
+	int rc=esp_sdr_ready && !tx_session && esp_sdr_get_freq()==2680
+	       ? s31_ring_restart(S31_TX_RX_RATE) : -EAGAIN;
+	sdr_mutex_unlock(&s31_lock);
+	return rc;
+}
+
 /* Called once by the single-task lab probe after a positive AICH. No tone
  * here, so the initial tune remains valid. Caller ends a successful session. */
 int s31_prach_resume(void)

@@ -2,6 +2,10 @@
 
 Experimental host-assisted test for the isolated, attenuated OpenBTS lab. It uses a fixed downlink at 2680 MHz and uplink at 2560 MHz with primary scrambling code 469, scrambling word 0, signature 13 and subchannel 1. The default build omits the software SIM. An opt-in build runs a full data-plane probe over 3G against a public test fixture: packet attach, an assigned IPv4 bearer, ICMP, UDP, DNS, TCP, HTTP over a single connection, an orderly radio release, and an experimental bounded UDP sensor-relay mode. A full UE would read the PRACH parameters from SIB5. This lab implementation uses the values checked in the local OpenBTS configuration and requires the broadcast SIB5 to reassemble.
 
+The separate S31 Ethernet relay can opt into [on-board acquisition](../../components/common/umts_acquire/README.md).
+That build queues one Ethernet packet and uses the board's own broadcast decoder
+and clock to start a single lab session. This app retains the host-controlled shell.
+
 ## Build and validate
 
 Run `sh scripts/test_umts_host.sh` from the repository root for the [offline suite](host/README.md#offline-checks).

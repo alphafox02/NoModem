@@ -103,3 +103,25 @@ def run(port, root, beacon, main, *, simulated):
                 [b'RRC_RELEASE command=0', b'RRC_RELEASE verified=1', b'RRC_RELEASE result=0']):
             raise ValueError('relay exchange or release incomplete')
         print(f'RELAY_PASS verified={bridge.turn} released=1', flush=True)
+
+
+def verify_wired(reply):
+    """Validate board forwarding and release. The sensor checks the actual replies."""
+    count = 0
+    status = []
+    for line in reply.splitlines():
+        if line.startswith(b'WIRED_REPLY '):
+            m = re.fullmatch(rb'WIRED_REPLY ([0-7]) sent=(\d+) received=(\d+)', line)
+            if (status or not m or int(m[1]) != count or not 1 <= int(m[2]) <= LIMIT
+                    or not 1 <= int(m[3]) <= 128):
+                raise ValueError('invalid wired reply sequence')
+            count += 1
+        elif line.startswith((b'RELAY_', b'RRC_RELEASE ')):
+            if line.startswith((b'RELAY_RX attempt=', b'RELAY_RETRY index=', b'RELAY_PILOT attempt=')):
+                continue
+            status.append(line)
+    if not count or status != [f'RELAY_DONE matched={count} result=0'.encode(),
+                               b'RRC_RELEASE command=0', b'RRC_RELEASE verified=1',
+                               b'RRC_RELEASE result=0']:
+        raise ValueError('no wired data or incomplete release')
+    return count

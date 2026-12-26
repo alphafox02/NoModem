@@ -24,6 +24,9 @@
 #include "umts/lab_security.h"
 #include "lab_echo.h"
 #include "lab_udp.h"
+#ifdef UMTS_WIRED_RELAY
+#include "lab_wired.h"
+#endif
 #endif
 #include "umts/rach_message.h"
 #include "lab_shell.h"
@@ -430,6 +433,7 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 	return result;
 }
 
+#ifndef UMTS_WIRED_RELAY
 /* Interactive isolated relay. The radio Task polls USB only between radio
  * turns. Each R<turn><hex> request needs an explicit host write. An empty
  * request ends the session. Never reuse a previous turn on timeout. */
@@ -461,6 +465,8 @@ static int relay_read(unsigned turn,uint8_t *data)
 	return -ETIMEDOUT;
 }
 
+#endif
+
 static void release_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
 {
 	memset(release_tb,0,sizeof release_tb);
@@ -477,7 +483,11 @@ static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct l
 	int rc=lab_udp_open(echo->local,0);
 	bool idle=true;
 	while (!rc && done<LAB_RELAY_TURNS) {
+#ifdef UMTS_WIRED_RELAY
+		int n=lab_wired_read(data,LAB_SENSOR_MAX);
+#else
 		int n=relay_read(done,data);
+#endif
 		if (n<=0) { rc=n; break; }
 		rc=lab_udp_submit(data,(unsigned)n);
 		if (rc) break;
@@ -499,10 +509,16 @@ static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct l
 		if (received<=0) { rc=received ? received : -EBADMSG; break; }
 		echo->sn=lab_udp_ack();
 		idle=true;
+#ifdef UMTS_WIRED_RELAY
+		rc=lab_wired_send(data,(unsigned)received);
+		if (rc) break;
+		P("WIRED_REPLY %u sent=%d received=%d\n",done,n,received);
+#else
 		P("RELAY_REPLY %u ",done);
 		for (int i=0;i<received;i++) P("%02x",(unsigned)data[i]);
 		P("\n");
 		sdr_console_sync();
+#endif
 		done++;
 	}
 	lab_udp_close();
@@ -1178,6 +1194,9 @@ static bool command(char **w,int n)
 	if (n==1 && !strcmp(w[0],"trace")) { mark(0); P("TRACE ready\n"); }
 	else if (n==1 && (!strcmp(w[0],"arm-fach") || !strcmp(w[0],"arm-complete") || !strcmp(w[0],"arm-packet") || public_arm(w[0]))) {
 		if (fired || prepared || fach) return false;
+#ifdef UMTS_WIRED_RELAY
+		if (strcmp(w[0],"arm-relay") || lab_wired_arm()) return false;
+#endif
 		fach=heap_caps_aligned_alloc(128,FACH_PAGES*FACH_WORDS*sizeof(*fach),
 			MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
 		if (fach) decoder=heap_caps_malloc(sizeof(*decoder),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -1204,7 +1223,15 @@ static bool command(char **w,int n)
 		allow_packet=allow_public || (fach && !strcmp(w[0],"arm-packet"));
 		allow_complete=allow_packet || (fach && !strcmp(w[0],"arm-complete"));
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
+#ifdef UMTS_WIRED_RELAY
+		if (!allow_relay) lab_wired_close();
+		if (allow_relay) {
+			P("FACH armed=1 wired=1 max=52 turns=8 release=1\n");
+			return true;
+		}
+#else
 		if (allow_relay) { P("FACH armed=1 relay=1 max=52 turns=8 release=1\n"); return true; }
+#endif
 		if (allow_release) { P("FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 http=1 rounds=16 release=1\n"); return true; }
 		if (allow_http) { P("FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 http=1 rounds=16\n"); return true; }
 		if (allow_stream) { P("FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 tcp=1 rounds=6\n"); return true; }
@@ -1270,6 +1297,9 @@ static bool command(char **w,int n)
 		else if (!strcmp(w[0],"request2560")) {
 			if (!prepared) return false;
 			once(target,false,(int)pos,MESSAGE);
+#ifdef UMTS_WIRED_RELAY
+			lab_wired_close();
+#endif
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
 			/* Includes all early returns from the access sequence. */
 			umts_lab_transfer_clear(&public_reply);
@@ -1303,6 +1333,9 @@ static void worker(void *arg)
 	if (!rc) rc=esp_sdr_rx_set_lpf(0);
 	if (!rc) rc=esp_sdr_rx_set_gain(10);
 	if (!rc) rc=esp_sdr_tx_set_gain(0);
+#ifdef UMTS_WIRED_RELAY
+	if (!rc) rc=lab_wired_start();
+#endif
 	P("S31 PRACH RX init=%d hash=%08x\n",rc,(unsigned)ready_hash);
 	if (rc) { vTaskDelete(NULL); return; }
 	static const struct lab_shell shell={"S31 PRACH 1",no_sim,empty,clear,command};

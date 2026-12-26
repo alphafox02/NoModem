@@ -8,6 +8,9 @@ struct lab_echo {
     uint8_t local[4];
     uint32_t token;
     bool rb5_status; /* CRC-valid RB5 control in the current listen window. */
+#ifdef UMTS_WIRED_RELAY
+    bool idle_window; /* Locked to idle TFCI throughout the last reply window. */
+#endif
     uint16_t sn; /* Number of verified request/reply pairs on this bearer. */
 };
 

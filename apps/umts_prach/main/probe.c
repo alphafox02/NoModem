@@ -221,6 +221,20 @@ static int receive_dch(uint64_t *origin,unsigned dl_code,struct lab_echo *echo,b
 	for (int i=0;i<count && i<4;i++)
 		P("DCH_LOCK frame=%d shift=%d cpich=%u tf1=%u tf0=%u\n",i,
 		  (int)frames[i].first-(int)nominal-160000*i,frames[i].pilot_permille,frames[i].tfci1,frames[i].tfci0);
+	#ifdef UMTS_WIRED_RELAY
+	/* With a lost final UL segment the peer can stay idle instead of
+	 * sending STATUS. Require an entire locked window, not just no CRC. */
+	if (reply && allow_relay && count >= 12) {
+		echo->idle_window=true;
+		for (int i=0;i<count;i++) {
+			if (frames[i].tfci0<100 || frames[i].tfci1>=70 ||
+			    frames[i].pilot_permille<100) {
+				echo->idle_window=false;
+				break;
+			}
+		}
+	}
+#endif
 	if (count>0) *origin=fach_t0[0]+(uint64_t)frames[count-1].first*(SDR_CYCLES_PER_US/16);
 	uint8_t am[2][34]={{0}};
 	unsigned seen=0,passed=0,candidates=0,peak=0;
@@ -493,11 +507,18 @@ static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct l
 		if (rc) break;
 		idle=false;
 		echo->rb5_status=false;
+#ifdef UMTS_WIRED_RELAY
+		echo->idle_window=false;
+#endif
 		rc=exchange_dch(d,origin,echo,ECHO_PACKET);
+		bool can_repeat=echo->rb5_status;
+#ifdef UMTS_WIRED_RELAY
+		can_repeat=can_repeat || echo->idle_window;
+#endif
 		/* STATUS with no data may mean the peer missed an uplink block.
 		 * Repeat one frozen train per request, at most twice per session.
 		 * Do not infer a positive ACK from the control block. */
-		if (rc==-ENODATA && echo->rb5_status && retries<2 &&
+		if (rc==-ENODATA && can_repeat && retries<2 &&
 		    lab_udp_pending(echo->sn)) {
 			retries++;
 			P("RELAY_RETRY index=%u count=%u\n",done,retries);
@@ -1054,12 +1075,18 @@ static void listen(uint64_t ref, unsigned slot_index, unsigned count, enum liste
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
 
 
-/* Measure CPICH in three earlier slots on the same frame clock. A preflight
+/* Measure CPICH in earlier slots on the same frame clock. A preflight
  * measurement cannot acknowledge a request or alter its timing estimate. */
 static int relay_pilot_check(uint64_t target,unsigned slot)
 {
 	uint64_t origin=target-((uint64_t)36*SDR_CYCLES_PER_US*100+192)/384;
-	for (unsigned i=0;i<3;i++) {
+	/* The last wired probe is slot 125, still 16 ms before slot 149. */
+#ifdef UMTS_WIRED_RELAY
+	const unsigned attempts=5;
+#else
+	const unsigned attempts=3;
+#endif
+	for (unsigned i=0;i<attempts;i++) {
 		unsigned offset=29+24*i;
 		uint64_t at=origin+((uint64_t)offset*SDR_CYCLES_PER_US*2000+1)/3
 		            -(uint64_t)AICH_LEAD*SDR_CYCLES_PER_US/16;
@@ -1085,7 +1112,7 @@ static int relay_pilot_check(uint64_t target,unsigned slot)
 		}
 		P("RELAY_PILOT attempt=%u score=%d offset=%d power=%u spikes=%u\n",
 		  i+1,(int)(1000*r.pilot),r.offset_samples,energy/4096,outliers);
-		if (r.pilot>=.35f || i==2) break;
+		if (r.pilot>=.35f || i+1==attempts) break;
 		rc=s31_prach_restart_rx();
 		if (rc) return rc;
 	}

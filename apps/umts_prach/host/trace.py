@@ -45,7 +45,8 @@ def trace(args):
         with (out/'uart.log').open('wb') as log:
             monitor=threading.Thread(target=track,args=(aux,log,stop),daemon=True)
             monitor.start()
-            time.sleep(1.6)  # CP2102 line transition can reset USB-JTAG.
+            # The wired firmware also negotiates Ethernet during boot.
+            time.sleep(6.5 if args[3:] == ["--one-wired-conducted-test"] else 1.6)
             try:
                 with link() as p:
                     print(query(p,'stat')[-160:],flush=True)

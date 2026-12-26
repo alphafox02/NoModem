@@ -6,7 +6,7 @@ set(uicc ${CMAKE_CURRENT_LIST_DIR}/../../../third_party/onomondo-uicc)
 set(ue ${CMAKE_CURRENT_LIST_DIR}/../../modem/lte_ue)
 
 idf_component_register(SRCS "tower_core.c" "tower_dl.c" "tower_crypto.c" "tower_attach.c" "tower_conn.c"
-                            "${ue}/s3_lte_dl.c"
+                            "${ue}/s3_lte_dl.c" "${ue}/s3_aes.c"
                             "${uicc}/src/softsim/milenage/milenage.c"
                             "${uicc}/src/softsim/crypto/aes-internal.c"
                             "${uicc}/src/softsim/crypto/aes-internal-enc.c"

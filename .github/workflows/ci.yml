@@ -1,11 +1,11 @@
-# Checks every pull request (and main): the four apps build with ESP-IDF 6.1.1, and the host tests pass.
+# Checks every pull request (and pushes to main and esp32s31): the four apps build with ESP-IDF 6.1.1, and the host tests pass.
 # cell_scan's build also runs no_tx.cmake, so a receive-only scanner that links transmit code fails here.
 # No lab firmware builds or private data in this workflow.
 name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, esp32s31]
 permissions:
   contents: read
 concurrency:

@@ -2,8 +2,8 @@
 #include "lab_echo.h"
 #include <string.h>
 
-/* Documentation network routed only to the lab's isolated echo namespace. */
-static const uint8_t peer[4]={192,0,2,2};
+/* Documentation network on the isolated lab path. */
+static const uint8_t peer[4]={192,0,2,LAB_UDP_PEER_HOST};
 
 static unsigned checksum(const uint8_t *data,unsigned bytes)
 {

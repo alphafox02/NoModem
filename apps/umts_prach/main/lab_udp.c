@@ -446,7 +446,7 @@ int lab_udp_open(const uint8_t address[4],uint16_t token)
 static int send_payload(unsigned bytes)
 {
     struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(39031),
-                             .sin_addr.s_addr=htonl(0xc0000202u)};
+                             .sin_addr.s_addr=htonl(LAB_UDP_PEER_IPV4)};
     length=bytes+28;
     rx.seen=0;
     response_length=0;
@@ -534,7 +534,7 @@ int lab_udp_input(const uint8_t tb[35])
     int n=lwip_recvfrom(fd,data,sizeof data,0,(struct sockaddr *)&from,&len);
     if (n<0) return -errno;
     if ((unsigned)n!=bytes-28 || memcmp(data,rx.ip+28,n) || from.sin_family!=AF_INET ||
-        from.sin_addr.s_addr!=htonl(0xc0000202u) || from.sin_port!=htons(39031)) return -EBADMSG;
+        from.sin_addr.s_addr!=htonl(LAB_UDP_PEER_IPV4) || from.sin_port!=htons(39031)) return -EBADMSG;
     /* Credit both directions only after delivery to the same socket. */
     ul_sn=(ul_sn+lab_udp_blocks())&4095;
     dl_sn=(dl_sn+bytes/32+1)&4095;

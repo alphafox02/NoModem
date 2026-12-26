@@ -3,6 +3,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* The wired UDP fixture can run on either end of the same lab link. */
+#if defined(UMTS_WIRED_RELAY) && defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif
+#if defined(UMTS_WIRED_RELAY) && CONFIG_UMTS_WIRED_TUNNEL_PEER
+#define LAB_UDP_PEER_HOST 1u
+#else
+#define LAB_UDP_PEER_HOST 2u
+#endif
+#define LAB_UDP_PEER_IPV4 (0xc0000200u | LAB_UDP_PEER_HOST)
+
 /* One outstanding echo at a time. This lab profile carries one IP packet per AM PDU. */
 struct lab_echo {
     uint8_t local[4];

@@ -328,6 +328,13 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 	const bool ack_rb5=ping && (allow_segments || allow_tcp || allow_relay) && echo->sn;
 	const unsigned blocks=ping && allow_udp ? lab_udp_blocks() : 1;
 	if (!blocks || blocks>LAB_UL_BLOCKS) return -EINVAL;
+	/* The 250 MHz wired image can copy 672 additional samples into
+	 * the short slot. Leave the control pilot and long slot unchanged. */
+#ifdef UMTS_WIRED_RELAY
+	const unsigned short_words=DCH_WIRED_SHORT_WORDS;
+#else
+	const unsigned short_words=DCH_SHORT_WORDS;
+#endif
 	const unsigned stride=allow_train ? DCH_LONG_WORDS : 21333;
 	const unsigned words=allow_train ? 15*stride : stride;
 	/* In echo mode listen 30 ms earlier to cover the initial SRB3 pair
@@ -409,7 +416,7 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 			for (unsigned n=0;n<windows;n++) {
 				unsigned slot=n%15,fn=n/15;
 				unsigned first=(32000*slot+1)/3;
-				unsigned count=n%2 ? DCH_SHORT_WORDS : stride;
+				unsigned count=n%2 ? short_words : stride;
 				if (n) {
 					uint32_t begin=sdr_cycles32();
 					const uint32_t *source=wave;

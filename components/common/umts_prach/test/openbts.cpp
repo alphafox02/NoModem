@@ -70,31 +70,33 @@ int main()
 		}
 		// OpenBTS receives frame 4 starting on a long slot. Model the exact
 		// active samples at 16 Msps and zero energy during each refill.
-		SoftVector observed(1200), ordered(1200);
-		BitVector recovered(396);
-		float tfci[30];
-		for (unsigned slot=0;slot<15;slot++) {
-			unsigned length=slot%2 ? DCH_SHORT_WORDS : DCH_LONG_WORDS;
-			for (unsigned bit=0;bit<80;bit++) {
-				unsigned present=0;
-				for (unsigned j=0;j<32;j++)
-					present+=((32*bit+j)*25+3)/6<length;
-				observed[slot*80+bit]=.5f+(onair.bit(slot*80+bit) ? .499f : -.499f)*present/32;
+		for (unsigned short_words : {DCH_SHORT_WORDS,DCH_WIRED_SHORT_WORDS}) {
+			SoftVector observed(1200), ordered(1200);
+			BitVector recovered(396);
+			float tfci[30];
+			for (unsigned slot=0;slot<15;slot++) {
+				unsigned length=slot%2 ? short_words : DCH_LONG_WORDS;
+				for (unsigned bit=0;bit<80;bit++) {
+					unsigned present=0;
+					for (unsigned j=0;j<32;j++)
+						present+=((32*bit+j)*25+3)/6<length;
+					observed[slot*80+bit]=.5f+(onair.bit(slot*80+bit) ? .499f : -.499f)*present/32;
+				}
+				for (unsigned bit=0;bit<2;bit++) {
+					unsigned present=0;
+					for (unsigned j=0;j<256;j++)
+						present+=(((6+bit)*256+j)*25+3)/6<length;
+					bool one=(TrCHConsts::sTfciCodes[1]>>(2*slot+bit))&1;
+					tfci[2*slot+bit]=.5f+(one ? .499f : -.499f)*present/256;
+				}
 			}
-			for (unsigned bit=0;bit<2;bit++) {
-				unsigned present=0;
-				for (unsigned j=0;j<256;j++)
-					present+=(((6+bit)*256+j)*25+3)/6<length;
-				bool one=(TrCHConsts::sTfciCodes[1]>>(2*slot+bit))&1;
-				tfci[2*slot+bit]=.5f+(one ? .499f : -.499f)*present/256;
-			}
+			assert(findTfci(tfci,2)==1);
+			observed.deInterleavingNP(30,TrCHConsts::inter2Perm,ordered);
+			ordered.decode(turbo,recovered,perm);
+			for (unsigned bit=0;bit<396;bit++) assert(recovered.bit(bit)==input.bit(bit));
 		}
-		assert(findTfci(tfci,2)==1);
-		observed.deInterleavingNP(30,TrCHConsts::inter2Perm,ordered);
-		ordered.decode(turbo,recovered,perm);
-		for (unsigned bit=0;bit<396;bit++) assert(recovered.bit(bit)==input.bit(bit));
 	}
-	puts("DPDCH and DPCCH match OpenBTS on 1228800 composite chips; alternating-window decoder recovered 32/32 TFCIs, payloads and CRCs");
+	puts("DPDCH and DPCCH match OpenBTS on 1228800 composite chips; alternating-window decoder recovered 32/32 TFCIs, payloads and CRCs for each of the USB and wired layouts");
 	prach_chip chips[PRACH_CHIPS];
 	uint32_t d[PRACH_WORDS];
 	assert(prach_chips(512,0,0,chips)==-EINVAL);

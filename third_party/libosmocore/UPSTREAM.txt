@@ -1,0 +1,5 @@
+https://github.com/osmocom/libosmocore
+1.7.0, commit a1584d237bab2f1f6637cab1bdee86dad9c63881
+src/gsm/comp128.c -> comp128.c (unchanged, GPL-2.0-or-later)
+SHA256 d2b7267c7a1ec95bd0ac43b5d1ab415322593e3d5d589e6446896595ffc533fc
+COPYING is the GPL v2 text from /usr/share/common-licenses/GPL-2.

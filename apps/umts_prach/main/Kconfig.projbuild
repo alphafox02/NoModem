@@ -1,0 +1,6 @@
+config UMTS_PUBLIC_LAB_SIM
+    bool "Enable the one-shot isolated OpenBTS test subscriber"
+    default n
+    help
+        Allow arm-public-sim on the Band VII fixture. The algorithm and
+        test material are public and fixed. No personal profile is read.

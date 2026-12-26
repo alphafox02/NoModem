@@ -8,6 +8,7 @@ Copied unchanged from these projects (each folder's `UPSTREAM.txt` gives the exa
 | `esp-dsp/` | [esp-dsp](https://github.com/espressif/esp-dsp) | Apache-2.0 | Fast FFT kernels for the S3 and the S31 |
 | `esp-sdr/` | [esp-sdr](https://github.com/ESPARGOS/esp-sdr) | GPL-3.0 | Radio tuning tables |
 | `onomondo-uicc/` | [onomondo-uicc](https://github.com/onomondo/onomondo-uicc) | GPL-3.0 (Milenage/AES also BSD-3-Clause) | SoftSIM profile parsing, Milenage authentication |
+| `libosmocore/` | [libosmocore](https://github.com/osmocom/libosmocore) | GPL-2.0-or-later | COMP128v1 for the isolated UMTS lab SIM test |
 
 The project's own code is AGPL-3.0-or-later, and the firmware as a whole is distributed under AGPL-3.0-or-later
 (see the top-level `LICENSE`). The GPL-3.0 and Apache-2.0 files above keep their own licences: both may be combined

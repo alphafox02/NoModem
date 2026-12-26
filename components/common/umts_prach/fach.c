@@ -484,9 +484,24 @@ int fach_dch_demod(const struct fach_page *pages,unsigned count,unsigned nominal
     unsigned mask=0,num=0;
     for (unsigned j=0;j<6;j++) mask=(mask<<1)|((dl_code>>j)&1);
     int limit=pages[count-1].first+FACH_WORDS;
+    unsigned searches=2;
     for (int at=(int)nominal;at+160000+128<limit && num<capacity;at+=160000) {
         struct fach_dch_frame *f=&frames[num];
-        at=dch_align(pages,count,w,at,num ? 32 : 512,&f->pilot_permille);
+        int peak=dch_align(pages,count,w,at,num ? 32 : 512,&f->pilot_permille);
+        /* A weak pilot can walk the narrow tracker away from the frame.
+         * Retry from the predicted boundary, at most twice per capture.
+         * Keep the prediction through a fade unless the wide search finds
+         * a pilot strong enough for the relay's idle-window check. */
+        if (num && f->pilot_permille<50 && searches) {
+            unsigned quality;
+            int wide=dch_align(pages,count,w,at,512,&quality);
+            searches--;
+            if (quality>=100) {
+                peak=wide;
+                f->pilot_permille=quality;
+            }
+        }
+        if (f->pilot_permille>=50) at=peak;
         num++;
         f->first=at<0 ? 0 : (unsigned)at;
         f->tfci1=f->tfci0=0;

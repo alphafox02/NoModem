@@ -166,10 +166,17 @@ extern int s31_prach_restart_rx(void);
 static int relay_check_rx(uint64_t deadline)
 {
 	enum { N=2048 };
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+	/* Four noisy starts in a row can lose the entire Setup on reattach.
+	 * Bound the extra warm starts by both count and the capture deadline. */
+	const unsigned attempts=12;
+#else
+	const unsigned attempts=4;
+#endif
 	size_t room;
 	uint32_t *scratch=esp_sdr_rx_capture_scratch(&room);
 	if (!scratch || room<N) return -ENOMEM;
-	for (unsigned i=0;i<4;i++) {
+	for (unsigned i=0;i<attempts;i++) {
 		if (sdr_cycles64()+sdr_us_to_cycles(3000)>=deadline) break;
 		struct esp_sdr_rx_burst burst;
 		int rc=esp_sdr_rx_capture_into_at(ESP_SDR_RATE_16MSPS,N,scratch,&burst,0,0,NULL);
@@ -180,7 +187,8 @@ static int relay_check_rx(uint64_t deadline)
 			if (abs(a)>63 || abs(b)>63) spikes++;
 		}
 		P("RELAY_RX attempt=%u spikes=%u\n",i+1,spikes);
-		if (spikes<4 || i==3) break;
+		if (spikes<4 || i+1==attempts) break;
+		if (sdr_cycles64()+sdr_us_to_cycles(4000)>=deadline) break;
 		rc=s31_prach_restart_rx();
 		if (rc) return rc;
 	}

@@ -149,6 +149,35 @@ static int capture_pages(uint64_t at,unsigned limit)
 
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
 static uint8_t release_tb[48];
+extern int s31_prach_restart_rx(void);
+
+/* On this fixture good I/Q is near 4 counts RMS per axis. Several
+ * excursions past 63 in a short capture accompanied poor CPICH lock.
+ * Probe only the scratch bank and leave at least 3 ms for scheduling.
+ * The real decode still uses the unmodified radio samples. */
+static int relay_check_rx(uint64_t deadline)
+{
+	enum { N=2048 };
+	size_t room;
+	uint32_t *scratch=esp_sdr_rx_capture_scratch(&room);
+	if (!scratch || room<N) return -ENOMEM;
+	for (unsigned i=0;i<4;i++) {
+		if (sdr_cycles64()+sdr_us_to_cycles(3000)>=deadline) break;
+		struct esp_sdr_rx_burst burst;
+		int rc=esp_sdr_rx_capture_into_at(ESP_SDR_RATE_16MSPS,N,scratch,&burst,0,0,NULL);
+		if (rc) return rc;
+		unsigned spikes=0;
+		for (unsigned j=0;j<N;j++) {
+			int a=(int8_t)(scratch[j]>>12),b=(int8_t)(scratch[j]>>2);
+			if (abs(a)>63 || abs(b)>63) spikes++;
+		}
+		P("RELAY_RX attempt=%u spikes=%u\n",i+1,spikes);
+		if (spikes<4 || i==3) break;
+		rc=s31_prach_restart_rx();
+		if (rc) return rc;
+	}
+	return 0;
+}
 
 static int receive_dch(uint64_t *origin,unsigned dl_code,struct lab_echo *echo,bool reply,bool release)
 {
@@ -157,6 +186,10 @@ static int receive_dch(uint64_t *origin,unsigned dl_code,struct lab_echo *echo,b
 	 * frame. Begin in the preceding complete frame with the RX settled.
 	 * *origin is now the CPICH boundary of the transmit sequence. */
 	uint64_t start=*origin+sdr_us_to_cycles(122500);
+	if (allow_relay) {
+		int check=relay_check_rx(start);
+		if (check) return check;
+	}
 	while (sdr_cycles64()+sdr_us_to_cycles(4000)<start) vTaskDelay(1);
 	/* The SYN-ACK is complete by frame three on this peer. Shorten
 	 * just this capture so even a two-block GET beats its SYN retry. */
@@ -587,6 +620,16 @@ static void capture_fach(uint32_t start,unsigned slot)
 	uint64_t planned=now+delta;
 	int rc;
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
+	if (allow_relay) {
+		/* A whole frame preserves the nominal first-chip alignment. */
+		if (step!=PUBLIC_REPLY && step!=SECURITY_COMPLETE)
+			planned+=sdr_us_to_cycles(10000);
+		uint64_t first=planned;
+		if (step==PUBLIC_REPLY || step==SECURITY_COMPLETE)
+			first+=sdr_us_to_cycles(70000);
+		if (relay_check_rx(first)) { P("RELAY_RX failed\n"); return; }
+		while (sdr_cycles64()+sdr_us_to_cycles(4000)<planned) vTaskDelay(1);
+	}
 	if (((allow_http || allow_relay) && step==PUBLIC_REPLY) ||
 	    (allow_attach && (!allow_pdp || allow_http || allow_relay) && step==SECURITY_COMPLETE)) {
 		/* Peer ACK and first SRB2 or SRB3 block arrive around +100/+110 ms.
@@ -981,7 +1024,7 @@ static void listen(uint64_t ref, unsigned slot_index, unsigned count, enum liste
 }
 
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
-extern int s31_prach_restart_rx(void);
+
 
 /* Measure CPICH in three earlier slots on the same frame clock. A preflight
  * measurement cannot acknowledge a request or alter its timing estimate. */

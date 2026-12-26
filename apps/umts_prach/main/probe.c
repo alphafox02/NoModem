@@ -326,6 +326,22 @@ static uint32_t *tcp_idle,*tcp_ack2;
 
 enum dch_payload { BEARER_COMPLETE, ECHO_PACKET, TCP_ACK, FINAL_STATUS, RELEASE_REQUEST, RELEASE_COMPLETE };
 
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+/* A long burst leaves less time to refill the following short slot.
+ * Warm the next PSRAM prefix while the current long slot still has slack.
+ * Poll between small groups of cache lines. No samples or deadlines change. */
+static inline void warm_short_slot(const uint32_t *next,uint32_t target)
+{
+	enum { words=1792, group=128, line=CONFIG_CACHE_L1_DCACHE_LINE_SIZE/sizeof(uint32_t) };
+	_Static_assert((unsigned)words<=DCH_WIRED_SHORT_WORDS && words%group==0,"prefetch extends past short slot");
+	const volatile uint32_t *p=next;
+	for (unsigned k=0;k<words;k+=group) {
+		if ((int32_t)(target-sdr_cycles32())<(int32_t)sdr_us_to_cycles(55)) break;
+		for (unsigned j=0;j<group;j+=line) (void)p[k+j];
+	}
+}
+#endif
+
 static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo,enum dch_payload payload)
 {
 	const bool ping=payload==ECHO_PACKET || payload==TCP_ACK;
@@ -422,9 +438,9 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 				unsigned slot=n%15,fn=n/15;
 				unsigned first=(32000*slot+1)/3;
 				unsigned count=n%2 ? short_words : stride;
+				const uint32_t *source=wave;
 				if (n) {
 					uint32_t begin=sdr_cycles32();
-					const uint32_t *source=wave;
 					/* Fifteen slots per frame reverses the refill pattern on
 					 * odd frames. Send every coded block long-slot first. */
 					if (allow_data && !(fn&1) && fn>=lead_frames+4) {
@@ -437,6 +453,14 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 					if (us>max_copy_us) max_copy_us=us;
 				}
 				uint32_t target=(uint32_t)(at+fn*period+first*(SDR_CYCLES_PER_US/16));
+#if CONFIG_UMTS_WIRED_AUTONOMOUS
+				if (!(n&1) && n+1<windows) {
+					/* Slot 14 of an even frame is followed by slot 0 of
+					 * an odd frame. All data and ACK frames are even. */
+					const uint32_t *next=slot==14 ? wave : source+(slot+1)*stride;
+					warm_short_slot(next,target);
+				}
+#endif
 				int lead=(int32_t)(target-sdr_cycles32())/(int)SDR_CYCLES_PER_US;
 				if (lead<min_lead_us) min_lead_us=lead;
 				rc=esp_sdr_s31_tx_fire_window(count,target);

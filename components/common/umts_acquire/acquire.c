@@ -28,11 +28,14 @@ struct acq {
     bool verified;
 };
 
+_Static_assert(ACQ_ALIGN%_Alignof(struct acq)==0,"acquisition workspace alignment");
+_Static_assert((CHIPS*25+5)/6+1<ACQ_SAMPLES,"filter extends past capture");
+
 size_t acq_bytes(void) { return sizeof(struct acq); }
 
 struct acq *acq_init(void *mem, size_t bytes, unsigned mhz)
 {
-    if (!mem || bytes<sizeof(struct acq) || (uintptr_t)mem%_Alignof(struct acq)
+    if (!mem || bytes<sizeof(struct acq) || (uintptr_t)mem%ACQ_ALIGN
         || !mhz || mhz>1000) return NULL;
     struct acq *a=mem;
     memset(a,0,sizeof *a);

@@ -16,6 +16,7 @@ phy=$common/umts_phy
 "${CC:-cc}" -std=gnu11 -O2 -I"$phy/include" "$phy/test/test_bch.c" "$phy/umts_bch.c" -lm -o "$tmp/bch"
 "$tmp/bch"
 sh "$common/umts_si/test/run.sh"
+sh "$common/umts_acquire/test/run.sh"
 cd apps/umts_prach/host
 sh build-beacon.sh
 "${PYTHON:-python3}" -B test_beacon.py

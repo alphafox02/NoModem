@@ -5,7 +5,7 @@
 
 /* Fixed 16 Msps OpenBTS lab profile, PSC 469. One workspace per scan.
  * Run on the radio task, never concurrently with another BCH decoder. */
-enum { ACQ_SAMPLES=46080, ACQ_LIMIT=240 };
+enum { ACQ_SAMPLES=46080, ACQ_LIMIT=240, ACQ_ALIGN=8 };
 struct acq;
 struct acq_lock {
     unsigned frame;
@@ -17,6 +17,7 @@ struct acq_target {
     float residual, slope;
 };
 size_t acq_bytes(void);
+/* Provide at least acq_bytes() at an ACQ_ALIGN boundary. */
 struct acq *acq_init(void *mem, size_t bytes, unsigned mhz);
 int acq_push(struct acq *a, const int8_t *iq, size_t samples, uint64_t tick,
              struct acq_lock *lock);

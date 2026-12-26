@@ -1385,7 +1385,8 @@ static int acquire_lab(struct acq_target *target)
 	int rc=esp_sdr_set_freq_corr_ppb(access_ppb);
 	if (rc) return rc;
 	size_t bytes=acq_bytes();
-	uint8_t *mem=heap_caps_malloc(bytes+2*ACQ_SAMPLES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+	/* Ordinary S31 PSRAM allocations may be only four-byte aligned. */
+	uint8_t *mem=heap_caps_aligned_alloc(ACQ_ALIGN,bytes+2*ACQ_SAMPLES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
 	if (!mem) return -ENOMEM;
 	struct acq *a=acq_init(mem,bytes,SDR_CYCLES_PER_US);
 	unsigned locks=0,miss=0;
@@ -1396,7 +1397,10 @@ static int acquire_lab(struct acq_target *target)
 		sdr_sleep_us((i*7919u)%9539u);
 		struct acq_lock l;
 		rc=acquire_once(a,(int8_t *)(mem+bytes),&l);
-		if (rc==-ENODATA && ++miss<3) continue;
+		if (rc==-ENODATA) {
+			if (++miss<3) continue;
+			break;
+		}
 		if (rc) break;
 		miss=0;
 		locks++;
@@ -1418,7 +1422,7 @@ static int acquire_lab(struct acq_target *target)
 		if (rc==-ENODATA) continue;
 		if (rc) break;
 		rc=acq_predict(a,sdr_cycles64(),target);
-		if (!rc || (rc!=-ERANGE && rc!=-ENODATA)) break;
+		if (rc!=-ERANGE && rc!=-ENODATA) break;
 	}
 	heap_caps_free(mem);
 	return rc;

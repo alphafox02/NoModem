@@ -56,6 +56,13 @@ void esp_sdr_tx_loop_end(void);
  * -ETIMEDOUT (a bank did not finish). */
 int esp_sdr_tx_fire_frame(const size_t counts[3], uint32_t target_cycle);
 
+#if defined(CONFIG_IDF_TARGET_ESP32S31)
+/* Open TX session only. The contiguous window aliases the RX/staging banks.
+ * Write all words before firing. The pointer expires at session end. */
+uint32_t *esp_sdr_s31_tx_window(size_t *words);
+int esp_sdr_s31_tx_fire_window(size_t count, uint32_t target_cycle);
+#endif
+
 /* A stream: the three banks replayed as slots k = 0, 1, 2, ... back to back, every seam (bank 2 to bank 0 too)
  * ESP_SDR_SEAM_CYCLES, so three slots last (counts[0] + counts[1] + counts[2]) * 6 + 3 * ESP_SDR_SEAM_CYCLES
  * cycles at 40 MS/s, exactly, for as long as the stream runs. */

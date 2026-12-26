@@ -167,6 +167,14 @@ static bool valid_udp(const uint8_t *ip,unsigned bytes,const uint8_t local[4],bo
     return (ip[26] || ip[27]) && !checksum(pseudo,(bytes-8+1)&~1u);
 }
 
+/* Different-length replies still require the lab peer, both ports,
+ * the assigned local address, unfragmented IPv4 and both checksums. */
+bool lab_udp_from_peer(const uint8_t *ip,unsigned bytes,const uint8_t local[4])
+{
+    return valid_udp(ip,bytes,local,true) && bytes>28 &&
+           ip[20]*256+ip[21]==39031 && ip[22]*256+ip[23]==39032;
+}
+
 bool lab_udp_ipv4(const uint8_t *ip,unsigned bytes,const uint8_t local[4],const uint8_t *data,bool reply)
 {
     return valid_udp(ip,bytes,local,reply) &&

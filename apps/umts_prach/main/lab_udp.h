@@ -6,6 +6,12 @@
 /* One BSD UDP socket and one outstanding datagram on the test bearer. */
 int lab_udp_open(const uint8_t local[4],uint16_t token);
 int lab_udp_send(unsigned bytes);
+/* One open PDP socket. Submit, service the DCH until lab_udp_input succeeds,
+ * then read once. A pending request or unread reply blocks the next submit.
+ * Read returns the actual datagram size or a negative errno. */
+enum { LAB_SENSOR_MAX=52, LAB_REPLY_MAX=128, LAB_RELAY_TURNS=8 };
+int lab_udp_submit(const uint8_t *data,unsigned bytes);
+int lab_udp_read(uint8_t *data,unsigned capacity);
 unsigned lab_udp_blocks(void);
 unsigned lab_udp_ack(void);
 int lab_udp_packet(unsigned index,uint8_t tb[48]);

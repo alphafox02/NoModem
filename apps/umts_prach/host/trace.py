@@ -65,6 +65,11 @@ def trace(args):
                         main(p,out,args[2],True,False,0,True,True)
                     elif len(args)==4 and args[3]=='--one-registration-conducted-test':
                         main(p,out,args[2],True,False,0,True,False,True)
+                    elif len(args)==4 and args[3] in ('--one-relay-conducted-test','--one-sensor-conducted-test'):
+                        import relay
+                        if b'FACH armed=1 relay=1 max=52 turns=8 release=1' not in query(p,'arm-relay').splitlines():
+                            raise ValueError('relay lab test unavailable')
+                        relay.run(p,out,args[2],main,simulated=args[3]=='--one-relay-conducted-test')
                     elif len(args)==4 and args[3]=='--one-release-conducted-test':
                         if b'FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 http=1 rounds=16 release=1' not in query(p,'arm-release').splitlines():
                             raise ValueError('release lab test unavailable')

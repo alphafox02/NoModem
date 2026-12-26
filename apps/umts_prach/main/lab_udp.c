@@ -21,7 +21,9 @@ static uint8_t packet[LAB_IP_MAX],payload[LAB_UDP_MAX];
 static struct lab_reassembly rx;
 static unsigned length,ul_sn,dl_sn;
 static int fd=-1;
-static bool resolving;
+static bool resolving,from_app;
+static unsigned unread;
+_Static_assert((int)LAB_REPLY_MAX==(int)LAB_UDP_MAX,"UDP receive capacity");
 static ip_addr_t saved_server;
 static unsigned response_length;
 static int dns_result;
@@ -397,7 +399,10 @@ void lab_udp_close(void)
     if (fd>=0) lwip_close(fd);
     fd=-1;
     if (attached) tcpip_callback_wait(detach,NULL);
-    ready=false;
+    ready=from_app=false;
+    unread=response_length=length=0;
+    memset(&rx,0,sizeof rx);
+    memset(payload,0,sizeof payload);
 }
 
 static int open_bearer(const uint8_t address[4])
@@ -438,17 +443,45 @@ int lab_udp_open(const uint8_t address[4],uint16_t token)
     return 0;
 }
 
-int lab_udp_send(unsigned bytes)
+static int send_payload(unsigned bytes)
 {
-    if (fd<0 || ready || bytes<2 || bytes>LAB_UDP_MAX) return -EINVAL;
     struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(39031),
                              .sin_addr.s_addr=htonl(0xc0000202u)};
     length=bytes+28;
     rx.seen=0;
-    payload[0]^=(uint8_t)bytes;
+    response_length=0;
     int n=lwip_sendto(fd,payload,bytes,0,(struct sockaddr *)&addr,sizeof addr);
     if (n<0) return -errno;
     return (unsigned)n==bytes && ready ? 0 : -EIO;
+}
+
+int lab_udp_send(unsigned bytes)
+{
+    if (fd<0 || ready || from_app || bytes<2 || bytes>LAB_UDP_MAX) return -EINVAL;
+    payload[0]^=(uint8_t)bytes;
+    return send_payload(bytes);
+}
+
+int lab_udp_submit(const uint8_t *data,unsigned bytes)
+{
+    if (fd<0) return -ENOTCONN;
+    if (!data || !bytes) return -EINVAL;
+    if (bytes>LAB_SENSOR_MAX) return -EMSGSIZE;
+    if (ready || unread) return -EBUSY;
+    memcpy(payload,data,bytes);
+    from_app=true;
+    return send_payload(bytes);
+}
+
+int lab_udp_read(uint8_t *data,unsigned capacity)
+{
+    if (!data) return -EINVAL;
+    if (!unread) return -EAGAIN;
+    if (capacity<unread) return -EMSGSIZE;
+    unsigned n=unread;
+    memcpy(data,payload,n);
+    unread=0;
+    return (int)n;
 }
 
 unsigned lab_udp_blocks(void) { return length/45+1; }
@@ -462,14 +495,17 @@ int lab_udp_packet(unsigned index,uint8_t tb[48])
 int lab_udp_input(const uint8_t tb[35])
 {
     if (!ready) return -ENODATA;
-    int complete=resolving ? lab_ip_collect(&rx,&response_length,dl_sn,tb) :
+    int complete=(resolving || from_app) ? lab_ip_collect(&rx,&response_length,dl_sn,tb) :
                              lab_udp_collect(&rx,length,dl_sn,tb);
     if (!complete) return -ENODATA;
     if (complete<0) return -EBADMSG;
     const uint8_t *address=(const uint8_t *)&local.addr;
-    if (resolving ? !lab_dns_reply(rx.ip,response_length,address,packet) :
-                    !lab_udp_ipv4(rx.ip,length,address,payload,true)) return -EBADMSG;
-    unsigned bytes=resolving ? response_length : length;
+    unsigned bytes=(resolving || from_app) ? response_length : length;
+    if (resolving) {
+        if (!lab_dns_reply(rx.ip,bytes,address,packet)) return -EBADMSG;
+    } else if (from_app) {
+        if (!lab_udp_from_peer(rx.ip,bytes,address)) return -EBADMSG;
+    } else if (!lab_udp_ipv4(rx.ip,bytes,address,payload,true)) return -EBADMSG;
     struct pbuf *p=pbuf_alloc(PBUF_RAW,bytes,PBUF_RAM);
     if (!p) return -ENOMEM;
     if (pbuf_take(p,rx.ip,bytes)!=ERR_OK || bearer.input(p,&bearer)!=ERR_OK) {
@@ -489,11 +525,15 @@ int lab_udp_input(const uint8_t tb[35])
     uint8_t data[LAB_UDP_MAX+1];
     int n=lwip_recvfrom(fd,data,sizeof data,0,(struct sockaddr *)&from,&len);
     if (n<0) return -errno;
-    if ((unsigned)n!=length-28 || memcmp(data,payload,n) || from.sin_family!=AF_INET ||
+    if ((unsigned)n!=bytes-28 || memcmp(data,rx.ip+28,n) || from.sin_family!=AF_INET ||
         from.sin_addr.s_addr!=htonl(0xc0000202u) || from.sin_port!=htons(39031)) return -EBADMSG;
     /* Credit both directions only after delivery to the same socket. */
     ul_sn=(ul_sn+lab_udp_blocks())&4095;
-    dl_sn=(dl_sn+length/32+1)&4095;
+    dl_sn=(dl_sn+bytes/32+1)&4095;
+    if (from_app) {
+        memcpy(payload,data,n);
+        unread=(unsigned)n;
+    }
     ready=false;
     return 0;
 }

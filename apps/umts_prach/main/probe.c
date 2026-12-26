@@ -104,11 +104,11 @@ static int packet_hint;
 static bool allow_complete,setup_valid,allow_packet,played;
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
 static int access_ppb;
-static bool allow_public,reply_ready,allow_security,security_ready,allow_attach,attach_ready,allow_pdp,pdp_ready,allow_dch,allow_train,allow_data,allow_echo,allow_series,allow_udp,allow_segments,allow_dns,allow_tcp,allow_stream,allow_http,allow_release;
+static bool allow_public,reply_ready,allow_security,security_ready,allow_attach,attach_ready,allow_pdp,pdp_ready,allow_dch,allow_train,allow_data,allow_echo,allow_series,allow_udp,allow_segments,allow_dns,allow_tcp,allow_stream,allow_http,allow_release,allow_relay;
 static uint8_t attach_tb[RACH_TB_BYTES];
 static struct umts_lab_security security;
 static struct umts_lab_transfer public_reply;
-static bool public_arm(const char *name) { return !strcmp(name,"arm-public-sim") || !strcmp(name,"arm-security") || !strcmp(name,"arm-attach") || !strcmp(name,"arm-pdp") || !strcmp(name,"arm-dch") || !strcmp(name,"arm-train") || !strcmp(name,"arm-data") || !strcmp(name,"arm-echo") || !strcmp(name,"arm-series") || !strcmp(name,"arm-udp") || !strcmp(name,"arm-segments") || !strcmp(name,"arm-dns") || !strcmp(name,"arm-tcp") || !strcmp(name,"arm-stream") || !strcmp(name,"arm-http") || !strcmp(name,"arm-release"); }
+static bool public_arm(const char *name) { return !strcmp(name,"arm-public-sim") || !strcmp(name,"arm-security") || !strcmp(name,"arm-attach") || !strcmp(name,"arm-pdp") || !strcmp(name,"arm-dch") || !strcmp(name,"arm-train") || !strcmp(name,"arm-data") || !strcmp(name,"arm-echo") || !strcmp(name,"arm-series") || !strcmp(name,"arm-udp") || !strcmp(name,"arm-segments") || !strcmp(name,"arm-dns") || !strcmp(name,"arm-tcp") || !strcmp(name,"arm-stream") || !strcmp(name,"arm-http") || !strcmp(name,"arm-release") || !strcmp(name,"arm-relay"); }
 #else
 static const bool allow_public=false,allow_security=false,allow_attach=false,allow_pdp=false;
 static bool public_arm(const char *name) { (void)name; return false; }
@@ -274,7 +274,7 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 {
 	const bool ping=payload==ECHO_PACKET || payload==TCP_ACK;
 	const bool ack_srb3=ping && (allow_series || allow_udp) && !echo->sn;
-	const bool ack_rb5=ping && (allow_segments || allow_tcp) && echo->sn;
+	const bool ack_rb5=ping && (allow_segments || allow_tcp || allow_relay) && echo->sn;
 	const unsigned blocks=ping && allow_udp ? lab_udp_blocks() : 1;
 	if (!blocks || blocks>LAB_UL_BLOCKS) return -EINVAL;
 	const unsigned stride=allow_train ? DCH_LONG_WORDS : 21333;
@@ -284,13 +284,14 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 	/* After a receive gap the peer may need several pilot frames to
 	 * reacquire. Keep the SYN exchange short and preserve frame parity,
 	 * block order and the receive window relative to the payload. */
-	const unsigned lead_frames=allow_http && ping && echo->sn>2 ? 6 : 0;
+	const bool repeat=allow_http || allow_relay;
+	const unsigned lead_frames=ping && ((allow_http && echo->sn>2) || (allow_relay && echo->sn)) ? 6 : 0;
 	/* Repeat the same AM PDU before advancing SN in this bounded test.
 	 * Each copy uses a long-slot-first frame. Align RX to the earliest
 	 * possible final PDU, including the preceding copies. */
-	const unsigned copies=allow_http ? 2 : 1;
+	const unsigned copies=repeat ? 2 : 1;
 	const unsigned extra=2*(blocks-1)*(copies-1);
-	const unsigned frames=lead_frames+(allow_http ? (blocks==1 ? 9 : 3+4*blocks) :
+	const unsigned frames=lead_frames+(repeat ? (blocks==1 ? 9 : 3+4*blocks) :
 	                                allow_echo ? (blocks==4 ? 11 : 9) : 12);
 	const unsigned windows=allow_train ? 15*frames : 1;
 	unsigned completed=0,max_copy_us=0;
@@ -367,7 +368,7 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 						unsigned index=(fn-lead_frames-4)/(2*copies);
 						if (index<blocks) source=data[index];
 					}
-					if (ack && fn==lead_frames+((ack_rb5 || allow_dns || allow_tcp) ? 2 : 6)) source=ack;
+					if (ack && fn==lead_frames+((ack_rb5 || allow_dns || allow_tcp || allow_relay) ? 2 : 6)) source=ack;
 					memcpy(dst,source+slot*stride,count*sizeof *dst);
 					unsigned us=(sdr_cycles32()-begin)/SDR_CYCLES_PER_US;
 					if (us>max_copy_us) max_copy_us=us;
@@ -395,6 +396,78 @@ static int exchange_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab
 	return result;
 }
 
+/* Interactive isolated relay. The radio Task polls USB only between radio
+ * turns. Each R<turn><hex> request needs an explicit host write. An empty
+ * request ends the session. Never reuse a previous turn on timeout. */
+static int relay_read(unsigned turn,uint8_t *data)
+{
+	P("RELAY_WAIT %u\n",turn);
+	sdr_console_sync();
+	const uint64_t until=sdr_cycles64()+sdr_us_to_cycles(2000000);
+	unsigned pos=0;
+	while (sdr_cycles64()<until) {
+		int ch=sdr_console_getc();
+		if (ch<0) { vTaskDelay(1); continue; }
+		if (ch=='\r') return pos>=2 && !(pos&1) ? (int)(pos-2)/2 : -EINVAL;
+		if (!pos) {
+			if (ch!='R') return -EINVAL;
+		} else if (pos==1) {
+			if (ch!='0'+(int)turn) return -EINVAL;
+		} else {
+			if (pos>=2+2*LAB_SENSOR_MAX) return -EMSGSIZE;
+			int hex=ch>='0' && ch<='9' ? ch-'0' :
+			        ch>='a' && ch<='f' ? ch-'a'+10 : -1;
+			if (hex<0) return -EINVAL;
+			unsigned index=(pos-2)/2;
+			if (pos&1) data[index]|=hex;
+			else data[index]=hex<<4;
+		}
+		pos++;
+	}
+	return -ETIMEDOUT;
+}
+
+static void release_dch(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
+{
+	memset(release_tb,0,sizeof release_tb);
+	int rc=exchange_dch(d,origin,echo,RELEASE_REQUEST);
+	if (!rc) rc=exchange_dch(d,origin,echo,RELEASE_COMPLETE);
+	memset(release_tb,0,sizeof release_tb);
+	P("RRC_RELEASE result=%d\n",rc);
+}
+
+static void relay_session(const struct umts_lab_dch *d,uint64_t *origin,struct lab_echo *echo)
+{
+	uint8_t data[LAB_REPLY_MAX];
+	unsigned done=0;
+	int rc=lab_udp_open(echo->local,0);
+	bool idle=true;
+	while (!rc && done<LAB_RELAY_TURNS) {
+		int n=relay_read(done,data);
+		if (n<=0) { rc=n; break; }
+		rc=lab_udp_submit(data,(unsigned)n);
+		if (rc) break;
+		idle=false;
+		rc=exchange_dch(d,origin,echo,ECHO_PACKET);
+		if (rc) break;
+		int received=lab_udp_read(data,sizeof data);
+		if (received<=0) { rc=received ? received : -EBADMSG; break; }
+		echo->sn=lab_udp_ack();
+		idle=true;
+		P("RELAY_REPLY %u ",done);
+		for (int i=0;i<received;i++) P("%02x",(unsigned)data[i]);
+		P("\n");
+		sdr_console_sync();
+		done++;
+	}
+	lab_udp_close();
+	P("RELAY_DONE matched=%u result=%d\n",done,rc);
+	if (idle) {
+		if (done && exchange_dch(d,origin,echo,FINAL_STATUS)) return;
+		release_dch(d,origin,echo);
+	}
+}
+
 static void send_dch_probe(const struct umts_lab_dch *d,const struct fach_pilots *pilots)
 {
 	if (pilots->compared<240 || pilots->matched*10<7*pilots->compared ||
@@ -404,6 +477,7 @@ static void send_dch_probe(const struct umts_lab_dch *d,const struct fach_pilots
 	if (exchange_dch(d,&origin,&echo,BEARER_COMPLETE) || !allow_echo || d->offset_chips) return;
 	/* Only the assigned lab pool, one new bearer and one outstanding request. */
 	if (memcmp(echo.local,"\xc0\xa8\x63",3) || !echo.local[3] || echo.local[3]==255) return;
+	if (allow_relay) { relay_session(d,&origin,&echo); return; }
 	if (allow_tcp) {
 		unsigned rounds=allow_http ? LAB_HTTP_ROUNDS : allow_stream ? LAB_TCP_ROUNDS : 1, total=0;
 		int rc=allow_http ? lab_http_open(echo.local,sdr_cycles32()) :
@@ -448,13 +522,7 @@ static void send_dch_probe(const struct umts_lab_dch *d,const struct fach_pilots
 		tcp_idle=tcp_ack2=NULL;
 		lab_udp_close();
 		P("TCP_RESULT rc=%d\n",rc);
-		if (allow_release && !rc) {
-			memset(release_tb,0,sizeof release_tb);
-			rc=exchange_dch(d,&origin,&echo,RELEASE_REQUEST);
-			if (!rc) rc=exchange_dch(d,&origin,&echo,RELEASE_COMPLETE);
-			memset(release_tb,0,sizeof release_tb);
-			P("RRC_RELEASE result=%d\n",rc);
-		}
+		if (allow_release && !rc) release_dch(d,&origin,&echo);
 		return;
 	}
 	if (allow_dns) {
@@ -519,8 +587,8 @@ static void capture_fach(uint32_t start,unsigned slot)
 	uint64_t planned=now+delta;
 	int rc;
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
-	if ((allow_http && step==PUBLIC_REPLY) ||
-	    (allow_attach && (!allow_pdp || allow_http) && step==SECURITY_COMPLETE)) {
+	if (((allow_http || allow_relay) && step==PUBLIC_REPLY) ||
+	    (allow_attach && (!allow_pdp || allow_http || allow_relay) && step==SECURITY_COMPLETE)) {
 		/* Peer ACK and first SRB2 or SRB3 block arrive around +100/+110 ms.
 		 * Repeat around +320 ms. Reuse the same 152 pages, preserving
 		 * measured times across the gap. Both shifts are whole frames
@@ -812,7 +880,7 @@ static void request_once(uint64_t preamble,uint32_t offset,unsigned slot)
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
 	/* In the isolated HTTP trial shift the message by two DAC samples
 	 * to test the peer's integer-chip timing decision. */
-	if (allow_http) first+=2*(SDR_CYCLES_PER_US/16);
+	if (allow_http || allow_relay) first+=2*(SDR_CYCLES_PER_US/16);
 #endif
 	int margins[RACH_SLICES]={0};
 	unsigned issue[RACH_SLICES]={0};
@@ -992,7 +1060,7 @@ static void once(uint64_t target, bool short_test, int response_slot, enum liste
 		/* The CPU and RF clocks share the crystal. Advance from the
 		 * original acquisition using the measured frequency correction
 		 * so the eight access attempts keep one chip phase. */
-		if (allow_http)
+		if (allow_http || allow_relay)
 			at+=(int64_t)(periods*period)*access_ppb/1000000000LL;
 #endif
 		unsigned pos=((unsigned)response_slot+24*periods)%61440;
@@ -1017,10 +1085,11 @@ static bool command(char **w,int n)
 		allow_segments=allow_public && !strcmp(w[0],"arm-segments");
 		allow_dns=allow_public && !strcmp(w[0],"arm-dns");
 		allow_stream=allow_public && !strcmp(w[0],"arm-stream");
+		allow_relay=allow_public && !strcmp(w[0],"arm-relay");
 		allow_release=allow_public && !strcmp(w[0],"arm-release");
 		allow_http=allow_release || (allow_public && !strcmp(w[0],"arm-http"));
 		allow_tcp=allow_http || allow_stream || (allow_public && !strcmp(w[0],"arm-tcp"));
-		allow_udp=allow_tcp || allow_dns || allow_segments || (allow_public && !strcmp(w[0],"arm-udp"));
+		allow_udp=allow_relay || allow_tcp || allow_dns || allow_segments || (allow_public && !strcmp(w[0],"arm-udp"));
 		allow_echo=allow_udp || allow_series || (allow_public && !strcmp(w[0],"arm-echo"));
 		allow_data=allow_echo || (allow_public && !strcmp(w[0],"arm-data"));
 		allow_train=allow_data || (allow_public && !strcmp(w[0],"arm-train"));
@@ -1032,6 +1101,7 @@ static bool command(char **w,int n)
 		allow_packet=allow_public || (fach && !strcmp(w[0],"arm-packet"));
 		allow_complete=allow_packet || (fach && !strcmp(w[0],"arm-complete"));
 #if CONFIG_UMTS_PUBLIC_LAB_SIM
+		if (allow_relay) { P("FACH armed=1 relay=1 max=52 turns=8 release=1\n"); return true; }
 		if (allow_release) { P("FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 http=1 rounds=16 release=1\n"); return true; }
 		if (allow_http) { P("FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 http=1 rounds=16\n"); return true; }
 		if (allow_stream) { P("FACH armed=1 complete=1 packet=1 public=1 security=1 attach=1 pdp=1 dch=1 train=1 data=1 tcp=1 rounds=6\n"); return true; }

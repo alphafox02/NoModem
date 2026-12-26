@@ -19,7 +19,7 @@ def status(p):
     if not m: raise ValueError('wrong state or waveform')
     return tuple(map(int,m.groups()))
 
-def main(p,root,beacon,tx,short,shift=0,aich=False,turn=False,message=False,message_timeout=35):
+def main(p,root,beacon,tx,short,shift=0,aich=False,turn=False,message=False,message_timeout=35,exchange=None):
     if message and not (tx and aich and not turn):
         raise ValueError("request requires an explicit preamble and AICH")
     if turn and not (aich and tx): raise ValueError("timing requires an explicit full AICH test")
@@ -112,7 +112,7 @@ def main(p,root,beacon,tx,short,shift=0,aich=False,turn=False,message=False,mess
         print(target_notice(start,target,(target-now)/mhz/1000,short,shift),flush=True)
         print(f'KEYING_NOW host_unix={time.time():.6f} command={cmd} state=request_only',flush=True)
         request=f'{cmd} {target} {start}' if aich else f'{cmd} {target}'
-        reply=query(p,request,message_timeout) if message else query(p,request)
+        reply=(exchange or query)(p,request,message_timeout) if message else query(p,request)
         print(reply.decode(errors='replace'),time.time(),flush=True)
         print(query(p,'stat').decode(errors='replace'),flush=True)
         return reply

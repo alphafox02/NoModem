@@ -25,6 +25,7 @@ struct lab_reassembly {
 
 bool lab_udp_segment(const uint8_t *ip,unsigned bytes,unsigned first,unsigned index,uint8_t tb[48]);
 int lab_udp_collect(struct lab_reassembly *rx,unsigned bytes,unsigned first,const uint8_t tb[35]);
+bool lab_udp_from_peer(const uint8_t *ip,unsigned bytes,const uint8_t local[4]);
 bool lab_udp_ipv4(const uint8_t *ip,unsigned bytes,const uint8_t local[4],const uint8_t *data,bool reply);
 
 /* An unknown-length IP reply must terminate at a valid AM length

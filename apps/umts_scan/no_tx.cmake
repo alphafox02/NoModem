@@ -1,0 +1,11 @@
+# The receive-only check (after the link): none of the radio's transmit entry points (esp_sdr: DAC playback, TX gain)
+# may be in the image. (force_txon_mode stays: Espressif's librftest object that holds force_rx_gain brings it,
+# uncalled.)
+execute_process(COMMAND ${NM} ${ELF} OUTPUT_VARIABLE syms RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "no_tx: nm failed on ${ELF}")
+endif()
+string(REGEX MATCHALL " [TtWw] (esp_sdr_dac_[a-z_]+|esp_sdr_tx_[a-z_]+)\n" tx "${syms}")
+if(tx)
+  message(FATAL_ERROR "no_tx: transmit code linked into a receive-only image:${tx}")
+endif()
